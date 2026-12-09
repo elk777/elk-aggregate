@@ -11,7 +11,7 @@
 // 自动切自建；vvhan 恢复更新后会自动切回。只存标题、排名、热度、链接。
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, desc, eq, like, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNull, like, lt, or } from "drizzle-orm";
 import { aiContracts } from "@space/privileged";
 import * as schema from "./schema";
 
@@ -149,6 +149,14 @@ const itemSchema = z.object({
   title: z.string(),
   hot: z.string(),
   url: z.string(),
+  // 入库时算好的旧名次（与上一轮榜单对比），取数通道不用填。
+  prevRank: z.number().nullable().optional(),
+});
+
+// 榜单卡片条目多带 prevRank：与上一次快照（约 15 分钟前）对比的旧名次，
+// null = 上次不在前 20（新上榜或趋势记录刚开始积累）。
+const boardItemSchema = itemSchema.extend({
+  prevRank: z.number().nullable(),
 });
 
 const boardSchema = z.object({
@@ -166,7 +174,7 @@ const boardSchema = z.object({
   hotLabel: z.string(),
   staleAfterMs: z.number(),
   totalItems: z.number(),
-  items: z.array(itemSchema),
+  items: z.array(boardItemSchema),
 });
 
 type BoardOut = z.infer<typeof boardSchema>;
@@ -281,10 +289,13 @@ async function fetchText(
     body?: string;
     headers?: Record<string, string>;
     timeoutMs?: number;
+    // 只读前 N 字节就停：虎嗅 RSS 全量 2.5MB、TapTap 页面 530KB，
+    // 需要的条目都在前面，读全量只会拖慢刷新甚至超时。
+    maxBytes?: number;
   } = {},
 ): Promise<string> {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 12000);
+  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 10000);
   try {
     const res = await fetch(url, {
       signal: ctrl.signal,
@@ -298,9 +309,33 @@ async function fetchText(
         ...(opts.headers ?? {}),
       },
     });
-    const text = await res.text();
-    if (!res.ok) throw new Error(`上游接口 HTTP ${res.status}`);
-    return text;
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(`上游接口 HTTP ${res.status}`);
+    }
+    if (opts.maxBytes && res.body) {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        total += value.length;
+        if (total >= opts.maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+      }
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.length;
+      }
+      return new TextDecoder().decode(merged);
+    }
+    return await res.text();
   } finally {
     clearTimeout(timer);
   }
@@ -926,14 +961,29 @@ Object.assign(SELF_SOURCES, {
   modelscope: {
     name: "魔搭 ModelScope",
     subtitle: "热门模型",
-    async fetchItems() {
-      const payload = asRecord(
-        await fetchJson("https://modelscope.cn/api/v1/models", {
-          method: "PUT",
-          referer: "https://modelscope.cn/models",
-          body: JSON.stringify({ PageSize: 50, PageNumber: 1, SortBy: "Default" }),
-        }),
-      );
+    async fetchItems(ctx: Ctx) {
+      // 服务端 fetch 实测常 12 秒以上不回响应头，curl 约 4 秒；
+      // 先走特权 curl 通道，失败再直连兜底。
+      let payload: Record<string, unknown>;
+      try {
+        const res = await ctx.executePrivileged(aiContracts.fetchSlow, {
+          key: "modelscope",
+        });
+        if (!res.ok) throw new Error(res.error || "curl 直连失败");
+        payload = asRecord(JSON.parse(res.body) as unknown);
+      } catch (curlError) {
+        // curl 都超时说明上游正慢，直连只会再等一轮，直接报错保留缓存。
+        const message = curlError instanceof Error ? curlError.message : "";
+        if (/timed out|timeout|\(28\)/i.test(message)) throw curlError;
+        payload = asRecord(
+          await fetchJson("https://modelscope.cn/api/v1/models", {
+            method: "PUT",
+            referer: "https://modelscope.cn/models",
+            timeoutMs: 8000,
+            body: JSON.stringify({ PageSize: 50, PageNumber: 1, SortBy: "Default" }),
+          }),
+        );
+      }
       const items: Item[] = [];
       for (const raw of asArray(asRecord(payload.Data).Models)) {
         const r = asRecord(raw);
@@ -1009,18 +1059,13 @@ Object.assign(SELF_SOURCES, {
     name: "虎嗅",
     subtitle: "最新资讯",
     async fetchItems() {
-      const html = await fetchText("https://www.huxiu.com/", {
+      // 虎嗅首页正文滴流极慢（实测 25 秒读不满 200KB），改走官方
+      // RSS 并只读前 512KB（约 29 篇），3-4 秒可回。
+      const xml = await fetchText("https://rss.huxiu.com/", {
         referer: "https://www.huxiu.com/",
+        maxBytes: 512_000,
       });
-      const items = mergeHtmlItems(
-        html,
-        [
-          /href="https:\/\/www\.huxiu\.com\/article\/(\d+)\.html"[\s\S]{0,600}?<h3[^>]*>([^<]{6,90})<\/h3>/g,
-          /<h3[^>]*>\s*<a[^>]+href="https:\/\/www\.huxiu\.com\/article\/(\d+)\.html"[^>]*>([^<]{6,90})<\/a>/g,
-        ],
-        (id) => `https://www.huxiu.com/article/${id}.html`,
-      );
-      return { items };
+      return feedResult(parseFeed(xml), "official");
     },
   },
   juejin: {
@@ -1375,11 +1420,24 @@ Object.assign(SELF_SOURCES, {
   kuaishou: {
     name: "快手",
     subtitle: "热榜",
-    async fetchItems() {
+    async fetchItems(ctx: Ctx) {
       // 首页 SSR 自带「快手热榜」前 10（含 1 条置顶，置顶无热度值）。
-      const html = await fetchText("https://www.kuaishou.com/?isHome=1", {
-        referer: "https://www.kuaishou.com/",
-      });
+      // 服务端 fetch 实测经常 25 秒无响应，curl 约 4 秒，先走 curl。
+      let html: string;
+      try {
+        const res = await ctx.executePrivileged(aiContracts.fetchSlow, {
+          key: "kuaishou",
+        });
+        if (!res.ok) throw new Error(res.error || "curl 直连失败");
+        html = res.body;
+      } catch (curlError) {
+        const message = curlError instanceof Error ? curlError.message : "";
+        if (/timed out|timeout|\(28\)/i.test(message)) throw curlError;
+        html = await fetchText("https://www.kuaishou.com/?isHome=1", {
+          referer: "https://www.kuaishou.com/",
+          timeoutMs: 8000,
+        });
+      }
       const items: Item[] = [];
       for (const chunk of html.split('class="rank-item"').slice(1)) {
         const m = chunk.match(
@@ -1525,9 +1583,11 @@ Object.assign(SELF_SOURCES, {
     name: "TapTap",
     subtitle: "安卓热门榜",
     async fetchItems() {
-      // 排行榜页 JSON-LD ItemList 即安卓热门榜前 10。
+      // 排行榜页 JSON-LD ItemList 即安卓热门榜前 10（在页面前段，
+      // 全页 530KB 只读前 320KB 就够）。
       const html = await fetchText("https://www.taptap.cn/top", {
         referer: "https://www.taptap.cn/",
+        maxBytes: 320_000,
       });
       const items: Item[] = [];
       for (const m of html.matchAll(
@@ -1797,6 +1857,28 @@ async function upsertBoard(
   const db = ctx.db<typeof schema>();
   const pinnedIdx = PINNED_ORDER.indexOf(board.key);
   const planIdx = PLAN_CATALOG.findIndex((p) => p.key === board.key);
+  // 排名升降：与上一轮这张榜的同名条目对比，旧名次随条目一起入库。
+  const existing = await db
+    .select({ itemsJson: schema.boards.itemsJson })
+    .from(schema.boards)
+    .where(eq(schema.boards.key, board.key));
+  const prevRankByTitle = new Map<string, number>();
+  try {
+    const prevItems = itemSchema.array().parse(
+      JSON.parse(existing[0]?.itemsJson ?? "[]"),
+    );
+    for (const item of prevItems) {
+      if (!prevRankByTitle.has(item.title)) {
+        prevRankByTitle.set(item.title, item.rank);
+      }
+    }
+  } catch {
+    // 旧缓存解析不了就当没有上一轮。
+  }
+  const itemsWithPrev = board.items.map((item) => ({
+    ...item,
+    prevRank: prevRankByTitle.get(item.title) ?? null,
+  }));
   const values = {
     key: board.key,
     name: board.name,
@@ -1805,7 +1887,7 @@ async function upsertBoard(
     fetchedAt,
     status: "ok" as const,
     lastError: null,
-    itemsJson: JSON.stringify(board.items),
+    itemsJson: JSON.stringify(itemsWithPrev),
     pinned: pinnedIdx >= 0 ? 1 : 0,
     // 精选 9 源在前，其余按方案目录顺序，方案外的 vvhan 榜排最后。
     sort: pinnedIdx >= 0 ? pinnedIdx : planIdx >= 0 ? 100 + planIdx : 300 + fallbackSort,
@@ -1815,6 +1897,69 @@ async function upsertBoard(
     .insert(schema.boards)
     .values(values)
     .onConflictDoUpdate({ target: schema.boards.key, set: values });
+  await recordSnapshot(ctx, board.key, board.items, fetchedAt);
+}
+
+// 热度字符串转数值（趋势曲线用）：1213万 / 3.9万 / ▲123 / 评分 8.6 /
+// 下载 1.2万 / ¥68 / 24h ★+2071 / 123K 等，解析不了给 0。
+function hotValue(hot: string): number {
+  const m = hot.replace(/,/g, "").match(/(\d+(?:\.\d+)?)\s*(亿|万|K|M)?/i);
+  if (!m) return 0;
+  const base = Number(m[1]);
+  if (!Number.isFinite(base)) return 0;
+  const unit = (m[2] ?? "").toUpperCase();
+  if (unit === "亿") return base * 100_000_000;
+  if (unit === "万") return base * 10_000;
+  if (unit === "K") return base * 1_000;
+  if (unit === "M") return base * 1_000_000;
+  return base;
+}
+
+const SNAPSHOT_MIN_GAP_MS = 12 * 60 * 1000;
+const SNAPSHOT_KEEP_MS = 8 * 24 * 60 * 60 * 1000;
+
+// 趋势快照：每张榜至少间隔约 12 分钟存一份前 20 名，保留近 8 天。
+async function recordSnapshot(
+  ctx: Ctx,
+  boardKey: string,
+  items: Item[],
+  capturedAt: number,
+  force = false,
+) {
+  if (items.length === 0) return;
+  const db = ctx.db<typeof schema>();
+  if (!force) {
+    const latest = await db
+      .select({ capturedAt: schema.snapshots.capturedAt })
+      .from(schema.snapshots)
+      .where(eq(schema.snapshots.boardKey, boardKey))
+      .orderBy(desc(schema.snapshots.capturedAt))
+      .limit(1);
+    if (latest[0] && capturedAt - latest[0].capturedAt < SNAPSHOT_MIN_GAP_MS) {
+      return;
+    }
+  }
+  await db.insert(schema.snapshots).values({
+    boardKey,
+    capturedAt,
+    itemsJson: JSON.stringify(
+      items.slice(0, 20).map((item) => ({
+        rank: item.rank,
+        title: item.title,
+        hot: item.hot,
+        hotValue: hotValue(item.hot),
+        url: item.url,
+      })),
+    ),
+  });
+  await db
+    .delete(schema.snapshots)
+    .where(
+      and(
+        eq(schema.snapshots.boardKey, boardKey),
+        lt(schema.snapshots.capturedAt, capturedAt - SNAPSHOT_KEEP_MS),
+      ),
+    );
 }
 
 async function upsertVvhanBoard(
@@ -1866,6 +2011,7 @@ interface RefreshResult {
   vvhanCount: number;
   selfNames: string[];
   failedNames: string[];
+  alertCount: number;
 }
 
 // 全量刷新锁：手动刷新、打开页面自动刷新、定时任务撞在一起时只跑一轮，
@@ -1882,7 +2028,8 @@ function refreshAll(ctx: Ctx): Promise<RefreshResult> {
 
 async function refreshAllInner(ctx: Ctx): Promise<RefreshResult> {
   const db = ctx.db<typeof schema>();
-  const fetchedAt = Date.now();
+  const startedAt = Date.now();
+  const fetchedAt = startedAt;
   const freshVvhanKeys = new Set<string>();
   const staleVvhanKeys: string[] = [];
   // 抖音等直连优先的源：vvhan 新鲜数据先扣住，直连成功就不用、失败才回退。
@@ -1891,7 +2038,10 @@ async function refreshAllInner(ctx: Ctx): Promise<RefreshResult> {
   let vvhanFailed = false;
 
   try {
-    const payload = (await fetchJson(`${VVHAN_BASE}?type=all`)) as { data?: unknown };
+    // vvhan 全量接口给 7 秒上限：它慢的时候不能吃掉自建源的时间预算。
+    const payload = (await fetchJson(`${VVHAN_BASE}?type=all`, {
+      timeoutMs: 7000,
+    })) as { data?: unknown };
     if (!payload || !Array.isArray(payload.data)) {
       throw new Error("vvhan 接口返回格式异常");
     }
@@ -1920,17 +2070,27 @@ async function refreshAllInner(ctx: Ctx): Promise<RefreshResult> {
     vvhanFailed = true;
   }
 
-  const selfTargets = Object.keys(SELF_SOURCES).filter(
-    (key) => !freshVvhanKeys.has(key) || PREFER_SELF.has(key),
-  );
-  // 40 路全并行会把部分上游挤到超时（2026-12-08 实测 11 个失败、单刷都通）；
-  // 用有界并发池（10 路）跑，慢源不堵住整批。
-  const settled = await mapPool(selfTargets, 10, (key) =>
+  // 慢源和精选源先跑：它们耗时最长，排在队尾只会把整轮拖到超时。
+  const SLOW_FIRST = ["kuaishou", "modelscope", "36Ke", "huxiu", "taptap", "steam", "qbitai"];
+  const priority = (key: string) => {
+    const slow = SLOW_FIRST.indexOf(key);
+    if (slow >= 0) return slow;
+    const pinned = PINNED_ORDER.indexOf(key);
+    return pinned >= 0 ? 10 + pinned : 100;
+  };
+  const selfTargets = Object.keys(SELF_SOURCES)
+    .filter((key) => !freshVvhanKeys.has(key) || PREFER_SELF.has(key))
+    .sort((a, b) => priority(a) - priority(b));
+  // 各源是不同主机、延迟为主：14 路并发比 10 路更快收尾；单请求
+  // 默认 10 秒超时，失败的在时间预算内自动重试一轮（瞬时超时
+  // 单刷通常能通，2026-12-09 实测 10 张超时榜单刷 8 张正常）。
+  const settled = await mapPool(selfTargets, 14, (key) =>
     upsertSelfBoard(ctx, key, fetchedAt),
   );
   const selfNames: string[] = [];
   const failedNames: string[] = [];
   const selfDoneKeys = new Set<string>();
+  const failures: { key: string; reason: unknown }[] = [];
   for (let i = 0; i < settled.length; i++) {
     const result = settled[i];
     const key = selfTargets[i] ?? "";
@@ -1939,23 +2099,49 @@ async function refreshAllInner(ctx: Ctx): Promise<RefreshResult> {
       selfNames.push(result.value);
       selfDoneKeys.add(key);
     } else {
-      const held = heldVvhan.get(key);
-      if (held) {
-        // 直连优先源失败：回退到刚扣住的 vvhan 新鲜数据。
-        await upsertVvhanBoard(ctx, key, held.board, held.items, fetchedAt, held.index);
-        vvhanCount++;
+      failures.push({ key, reason: result.reason });
+    }
+  }
+
+  // 失败重试一轮：只在整轮还剩时间预算时跑（动作约 30 秒上限），
+  // 最多重试 10 张、7 路并发；重试仍失败才写回错误状态。
+  let pendingFailures = failures;
+  if (failures.length > 0 && Date.now() - startedAt < 14000) {
+    const retryTargets = failures.slice(0, 10);
+    const retrySettled = await mapPool(retryTargets, 7, ({ key }) =>
+      upsertSelfBoard(ctx, key, Date.now()),
+    );
+    pendingFailures = failures.slice(10);
+    for (let i = 0; i < retrySettled.length; i++) {
+      const result = retrySettled[i];
+      const target = retryTargets[i];
+      if (!result || !target) continue;
+      if (result.status === "fulfilled") {
+        selfNames.push(result.value);
+        selfDoneKeys.add(target.key);
       } else {
-        failedNames.push(SELF_SOURCES[key]?.name ?? key);
-        // 失败写回数据库：卡片页脚能看到哪张刷失败了、为什么，
-        // 不再只靠一次性提示（提示消失就无从查起）。旧条目保留。
-        const message = friendlyError(
-          result.reason instanceof Error ? result.reason.message : "未知错误",
-        );
-        await db
-          .update(schema.boards)
-          .set({ status: "error", lastError: message.slice(0, 300) })
-          .where(eq(schema.boards.key, key));
+        pendingFailures.push({ key: target.key, reason: result.reason });
       }
+    }
+  }
+
+  for (const { key, reason } of pendingFailures) {
+    const held = heldVvhan.get(key);
+    if (held) {
+      // 直连优先源失败：回退到刚扣住的 vvhan 新鲜数据。
+      await upsertVvhanBoard(ctx, key, held.board, held.items, fetchedAt, held.index);
+      vvhanCount++;
+    } else {
+      failedNames.push(SELF_SOURCES[key]?.name ?? key);
+      // 失败写回数据库：卡片页脚能看到哪张刷失败了、为什么，
+      // 不再只靠一次性提示（提示消失就无从查起）。旧条目保留。
+      const message = friendlyError(
+        reason instanceof Error ? reason.message : "未知错误",
+      );
+      await db
+        .update(schema.boards)
+        .set({ status: "error", lastError: message.slice(0, 300) })
+        .where(eq(schema.boards.key, key));
     }
   }
 
@@ -1975,8 +2161,86 @@ async function refreshAllInner(ctx: Ctx): Promise<RefreshResult> {
   if (vvhanFailed) failedNames.push("vvhan通道");
   const count = vvhanCount + selfNames.length;
   if (count === 0) throw new Error("vvhan 与自建直连都没有返回数据");
+  // 订阅预警：刷新后扫描新榜单，命中关键词生成站内预警。
+  const alertCount = await evaluateSubscriptions(ctx).catch(() => 0);
   ctx.invalidateQueries();
-  return { count, vvhanCount, selfNames, failedNames };
+  return { count, vvhanCount, selfNames, failedNames, alertCount };
+}
+
+// ---------- 个人频道与订阅预警 ----------
+
+async function getFavoriteKeys(ctx: Ctx): Promise<string[]> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.userPrefs)
+    .where(eq(schema.userPrefs.key, "favoriteBoards"));
+  try {
+    const parsed = JSON.parse(rows[0]?.valueJson ?? "[]") as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((v): v is string => typeof v === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+async function setFavoriteKeys(ctx: Ctx, keys: string[]) {
+  const db = ctx.db<typeof schema>();
+  const values = { key: "favoriteBoards", valueJson: JSON.stringify(keys) };
+  await db
+    .insert(schema.userPrefs)
+    .values(values)
+    .onConflictDoUpdate({ target: schema.userPrefs.key, set: values });
+}
+
+function shanghaiDayKey(ts: number): string {
+  return new Date(ts + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+// 刷新后扫描订阅：关键词命中标题且名次在上限内就生成预警，
+// 同一订阅+榜单+标题每天只报一次。返回本轮新预警数。
+async function evaluateSubscriptions(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const subs = await db
+    .select()
+    .from(schema.subscriptions)
+    .where(eq(schema.subscriptions.enabled, 1));
+  if (subs.length === 0) return 0;
+  const boards = await loadBoards(ctx);
+  const now = Date.now();
+  const day = shanghaiDayKey(now);
+  let created = 0;
+  for (const sub of subs) {
+    const keyword = sub.keyword.toLowerCase();
+    for (const board of boards) {
+      if (sub.boardKey && board.key !== sub.boardKey) continue;
+      for (const item of board.items) {
+        if (item.rank > sub.maxRank) continue;
+        if (!item.title.toLowerCase().includes(keyword)) continue;
+        const inserted = await db
+          .insert(schema.alerts)
+          .values({
+            subscriptionId: sub.id,
+            keyword: sub.keyword,
+            boardKey: board.key,
+            boardName: `${board.name}${board.subtitle ? ` · ${board.subtitle}` : ""}`,
+            title: item.title,
+            rank: item.rank,
+            url: item.url,
+            dedupeKey: `${sub.id}:${board.key}:${item.title}:${day}`,
+            createdAt: now,
+          })
+          .onConflictDoNothing({ target: schema.alerts.dedupeKey })
+          .returning({ id: schema.alerts.id });
+        if (inserted[0]) created++;
+      }
+    }
+  }
+  await db
+    .delete(schema.alerts)
+    .where(lt(schema.alerts.createdAt, now - 30 * 24 * 60 * 60 * 1000));
+  return created;
 }
 
 async function loadBoards(ctx: Ctx, itemLimit = 0): Promise<BoardOut[]> {
@@ -2007,7 +2271,10 @@ async function loadBoards(ctx: Ctx, itemLimit = 0): Promise<BoardOut[]> {
       hotLabel: meta.hotLabel,
       staleAfterMs: meta.staleHours * 60 * 60 * 1000,
       totalItems: items.length,
-      items: itemLimit > 0 ? items.slice(0, itemLimit) : items,
+      items: (itemLimit > 0 ? items.slice(0, itemLimit) : items).map((item) => ({
+        ...item,
+        prevRank: item.prevRank ?? null,
+      })),
     };
   });
 }
@@ -2039,6 +2306,9 @@ const boardsResponse = z.object({
   fetchedAt: z.number(),
   serverNow: z.number(),
   cacheTtlMs: z.number(),
+  // 个人频道关注的榜单与未读预警数（页签角标用）。
+  favoriteKeys: z.array(z.string()),
+  unreadAlerts: z.number(),
 });
 
 function planWithStatus(boards: BoardOut[]) {
@@ -2404,16 +2674,188 @@ function shanghaiDateText(ts: number): string {
   return `${d.getUTCMonth() + 1}月${d.getUTCDate()}日`;
 }
 
+// ---------- 跨平台事件聚合 ----------
+// 把同一件事在多个榜单上的条目聚成一张事件卡：中文标题取 3/4 字组、
+// 英文取词组与带数字的词，按稀有度打分贪心聚类（与簇内任一条强
+// 相关才并入，避免链式漂移把同话题的不同事串成一团）。话题词
+// （具身智能/大模型/回购公司股份等）不作聚合依据。
+
+const EVENT_GENERIC = [
+  "回应", "官方", "发布", "表示", "宣布", "最新", "今日", "今年", "如何",
+  "为什么", "什么", "中国", "全球", "全国", "视频", "网友", "关注", "事件",
+  "相关", "已经", "可以", "一个", "记者", "报道", "消息", "现场", "近日",
+  "目前", "正在", "问题", "情况", "工作", "生活", "社会", "发展", "推进",
+  "加强", "提高", "实现", "完成", "开展", "举行", "召开", "参加", "出席",
+  "发表", "指出", "强调", "要求", "希望", "认为", "觉得", "知道", "看到",
+  "想到", "得到", "来到", "回到", "说到", "提到", "谈到", "男子", "女子",
+  "多个", "一名", "热议", "通过", "进行", "之后", "之前", "期间", "了解",
+  "据悉", "日前", "对于", "因为", "所以", "但是", "如果", "虽然", "而且",
+  "或者", "还是", "还有", "没有", "不是", "就是", "也是", "都是", "一次",
+  "一种", "一样", "一起", "一直", "一下", "起来", "出来", "进去", "回来",
+  "过来", "过去", "现在", "时候", "时间", "具身智能", "智能体", "大模型",
+  "人工智能", "公司股份", "这家公司", "回购公司", "股份有限", "有限公司",
+  "控股股东", "机器人", "新能源", "半导体", "芯片", "模型", "智能", "科技",
+  "公司", "股份", "投资", "建设", "项目", "亿元", "万元", "增长", "下降",
+  "市场", "行业", "企业", "产品", "服务", "用户", "平台", "系统", "功能",
+  "升级", "更新", "正式", "全新", "首个", "首次", "首支", "片段", "电影",
+  "一文看懂", "开庭审理", "公开开庭", "一文", "看懂", "开庭", "审理",
+  "委员会", "董事会", "亿美元", "元素", "演变", "成员",
+];
+
+function eventGrams(title: string): Set<string> {
+  const grams = new Set<string>();
+  for (const run of title.match(/[\u4e00-\u9fff]+/g) ?? []) {
+    for (const n of [3, 4]) {
+      for (let i = 0; i + n <= run.length; i++) {
+        const gram = run.slice(i, i + n);
+        if (EVENT_GENERIC.some((g) => gram.includes(g))) continue;
+        grams.add(gram);
+      }
+    }
+  }
+  const words = title.match(/[A-Za-z][A-Za-z0-9]*/g) ?? [];
+  for (let i = 0; i + 1 < words.length; i++) {
+    grams.add(`${words[i]} ${words[i + 1]}`.toLowerCase());
+  }
+  for (const word of words) {
+    if (/\d/.test(word) && word.length >= 3) grams.add(word.toLowerCase());
+  }
+  for (const m of title.match(/\d+(?:\.\d+)?(?:亿|万)/g) ?? []) grams.add(m);
+  return grams;
+}
+
+interface EventItem {
+  boardKey: string;
+  boardName: string;
+  subtitle: string;
+  source: BoardSource;
+  updateTime: string;
+  rank: number;
+  title: string;
+  hot: string;
+  url: string;
+  prevRank: number | null;
+}
+
+function clusterEvents(boards: BoardOut[]): {
+  title: string;
+  boardCount: number;
+  bestRank: number;
+  score: number;
+  items: EventItem[];
+}[] {
+  const pool: (EventItem & { grams: Set<string>; order: number })[] = [];
+  boards.forEach((board, order) => {
+    for (const item of board.items.slice(0, 20)) {
+      pool.push({
+        boardKey: board.key,
+        boardName: board.name,
+        subtitle: board.subtitle,
+        source: board.source,
+        updateTime: board.updateTime,
+        rank: item.rank,
+        title: item.title,
+        hot: item.hot,
+        url: item.url,
+        prevRank: item.prevRank,
+        grams: eventGrams(item.title),
+        order,
+      });
+    }
+  });
+  const df = new Map<string, number>();
+  for (const item of pool) {
+    for (const gram of item.grams) df.set(gram, (df.get(gram) ?? 0) + 1);
+  }
+  const normalize = (t: string) => t.toLowerCase().replace(/[^\w\u4e00-\u9fff]/g, "");
+  const matchScore = (
+    a: (typeof pool)[number],
+    b: (typeof pool)[number],
+  ): number => {
+    const na = normalize(a.title);
+    if (na.length >= 4 && na === normalize(b.title)) return 10;
+    const shared = [...a.grams].filter(
+      (g) => b.grams.has(g) && (df.get(g) ?? 0) <= 10,
+    );
+    if (shared.length === 0) return 0;
+    const cjk = shared.filter((g) => /[\u4e00-\u9fff]/.test(g) && !/^\d/.test(g));
+    const other = shared.length - cjk.length;
+    const score = shared.reduce((sum, g) => sum + 2 / (df.get(g) ?? 1), 0);
+    if (cjk.length >= 2 && score >= 0.55) return score;
+    if (cjk.length >= 1 && other >= 1 && score >= 0.8) return score;
+    if (other >= 2 && score >= 0.8) return score;
+    return 0;
+  };
+
+  const sorted = [...pool].sort((a, b) => a.rank - b.rank || a.order - b.order);
+  const clusters: (typeof pool)[] = [];
+  // gram -> 簇下标，只和共享 gram 的簇比，避免全量两两比较。
+  const gramToClusters = new Map<string, Set<number>>();
+  for (const item of sorted) {
+    const candidateIdx = new Set<number>();
+    for (const gram of item.grams) {
+      for (const idx of gramToClusters.get(gram) ?? []) candidateIdx.add(idx);
+    }
+    let bestIdx = -1;
+    let bestScore = 0;
+    for (const idx of candidateIdx) {
+      const cluster = clusters[idx];
+      if (!cluster || cluster.some((x) => x.boardKey === item.boardKey)) continue;
+      const score = Math.max(...cluster.map((x) => matchScore(item, x)));
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = idx;
+      }
+    }
+    let targetIdx: number;
+    if (bestIdx >= 0 && bestScore > 0) {
+      clusters[bestIdx]?.push(item);
+      targetIdx = bestIdx;
+    } else {
+      clusters.push([item]);
+      targetIdx = clusters.length - 1;
+    }
+    for (const gram of item.grams) {
+      const set = gramToClusters.get(gram) ?? new Set<number>();
+      set.add(targetIdx);
+      gramToClusters.set(gram, set);
+    }
+  }
+
+  return clusters
+    .filter((c) => new Set(c.map((x) => x.boardKey)).size >= 2)
+    .map((cluster) => {
+      const items = [...cluster]
+        .sort((a, b) => a.rank - b.rank || a.order - b.order)
+        .map(({ grams: _grams, order: _order, ...rest }) => rest);
+      const boardCount = new Set(items.map((x) => x.boardKey)).size;
+      const bestRank = Math.min(...items.map((x) => x.rank));
+      // 代表标题：名次靠前里最短的一条，通常最干净。
+      const head = items.filter((x) => x.rank <= 3);
+      const title =
+        head.length > 0
+          ? ([...head].sort((a, b) => a.title.length - b.title.length)[0]
+              ?.title ?? "")
+          : (items[0]?.title ?? "");
+      const score =
+        boardCount * 100 +
+        items.reduce((sum, x) => sum + Math.max(0, 21 - x.rank), 0);
+      return { title, boardCount, bestRank, score, items };
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 40);
+}
+
 export const Actions = {
   getBoards: defineAction({
     description:
-      "按需读取缓存热榜和 59 入口覆盖情况：scope=pinned 只回精选 9 源、category 只回该分类、all 回全部、none 只回覆盖情况；每榜先回前 15 条（展开时用 getBoard 拉全量）。缓存为空或超过 15 分钟时自动刷新后再返回。",
+      "按需读取缓存热榜和 59 入口覆盖情况：scope=pinned 只回精选 9 源、mine 只回个人频道关注的榜、category 只回该分类、all 回全部、none 只回覆盖情况；每榜先回前 15 条（展开时用 getBoard 拉全量），条目带与上一轮对比的旧名次。缓存为空或超过 15 分钟时自动刷新后再返回。",
     request: z.object({
-      scope: z.enum(["pinned", "all", "category", "none"]).default("all"),
+      scope: z.enum(["pinned", "all", "category", "none", "mine"]).default("all"),
       category: z.string().max(20).default(""),
     }),
     response: boardsResponse,
-    privileged: [aiContracts.fetch36kr],
+    privileged: [aiContracts.fetch36kr, aiContracts.fetchSlow],
     async handler(ctx, args): Promise<z.infer<typeof boardsResponse>> {
       let boards = await loadBoards(ctx, 15);
       if (boards.length === 0 || Date.now() - lastFetchedAt(boards) > AUTO_REFRESH_MS) {
@@ -2424,24 +2866,48 @@ export const Actions = {
           // 上游失败时先给缓存（可能为空），页面上有刷新按钮可重试。
         }
       }
+      // 趋势记录首次启用：还没有任何快照时，用当前榜单存第一份，
+      // 之后的升降与曲线从这里开始积累。
+      const db = ctx.db<typeof schema>();
+      const anySnapshot = await db
+        .select({ id: schema.snapshots.id })
+        .from(schema.snapshots)
+        .limit(1);
+      if (!anySnapshot[0] && boards.length > 0) {
+        const full = await loadBoards(ctx);
+        for (const board of full) {
+          await recordSnapshot(ctx, board.key, board.items, Date.now(), true);
+        }
+      }
+      const favoriteKeys = await getFavoriteKeys(ctx);
+      const unread = await db
+        .select({ id: schema.alerts.id })
+        .from(schema.alerts)
+        .where(isNull(schema.alerts.readAt));
       const visible =
         args.scope === "none"
           ? []
           : args.scope === "pinned"
             ? boards.filter((b) => b.pinned)
-            : args.scope === "category"
-              ? boards.filter((b) =>
-                  PLAN_CATALOG.some(
-                    (entry) => entry.key === b.key && entry.category === args.category,
-                  ),
-                )
-              : boards;
+            : args.scope === "mine"
+              ? favoriteKeys
+                  .map((key) => boards.find((b) => b.key === key))
+                  .filter((b): b is BoardOut => Boolean(b))
+              : args.scope === "category"
+                ? boards.filter((b) =>
+                    PLAN_CATALOG.some(
+                      (entry) => entry.key === b.key && entry.category === args.category,
+                    ),
+                  )
+                : boards;
       return {
         boards: visible,
         ...planWithStatus(boards),
         fetchedAt: lastFetchedAt(boards),
         serverNow: Date.now(),
         cacheTtlMs: CACHE_TTL_MS,
+        favoriteKeys,
+        unreadAlerts: unread.length,
       };
     },
   }),
@@ -2587,7 +3053,7 @@ export const Actions = {
       fetchedAt: z.number(),
       note: z.string(),
     }),
-    privileged: [aiContracts.fetch36kr],
+    privileged: [aiContracts.fetch36kr, aiContracts.fetchSlow],
     async handler(ctx, args) {
       const boards = await loadBoards(ctx);
       const fetchedAt = lastFetchedAt(boards);
@@ -2617,6 +3083,9 @@ export const Actions = {
         if (result.failedNames.length > 0) {
           parts.push(`${result.failedNames.join("、")}刷新失败，保留缓存`);
         }
+        if (result.alertCount > 0) {
+          parts.push(`订阅命中 ${result.alertCount} 条新预警`);
+        }
         return {
           ok: true,
           boardCount: result.count,
@@ -2643,7 +3112,7 @@ export const Actions = {
       note: z.string(),
       board: boardSchema.nullable(),
     }),
-    privileged: [aiContracts.fetch36kr],
+    privileged: [aiContracts.fetch36kr, aiContracts.fetchSlow],
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const fetchedAt = Date.now();
@@ -2651,6 +3120,7 @@ export const Actions = {
         if (PREFER_SELF.has(args.key) && SELF_SOURCES[args.key]) {
           try {
             const name = await upsertSelfBoard(ctx, args.key, fetchedAt);
+            await evaluateSubscriptions(ctx).catch(() => 0);
             ctx.invalidateQueries();
             const boards = await loadBoards(ctx);
             return {
@@ -2664,20 +3134,22 @@ export const Actions = {
         }
         let vvhanNote = "";
         // vvhan 只提供少数源；其余源直接走自建/官方/中转，不白打一次 vvhan。
+        // 微博/百度/知乎/36氪的 vvhan 单榜接口长期 500（实测每次白等
+        // 1-5 秒），单刷直接走自建；全量刷新仍会看 vvhan 是否恢复更新。
         const vvhanCapable =
           !SELF_SOURCES[args.key] ||
-          ["wbHot", "douyinHot", "baiduRD", "zhihuHot", "36Ke", "itNews", "toutiao"].includes(
-            args.key,
-          );
+          ["douyinHot", "itNews", "toutiao"].includes(args.key);
         try {
           if (!vvhanCapable) throw new Error("skip-vvhan");
           const payload = (await fetchJson(
             `${VVHAN_BASE}?type=${encodeURIComponent(args.key)}`,
+            { timeoutMs: 7000 },
           )) as UpstreamBoard;
           const items = parseVvhanItems(payload?.data);
           if (payload && payload.success !== false && items.length > 0) {
             if (vvhanBoardFresh(payload)) {
               await upsertVvhanBoard(ctx, args.key, payload, items, fetchedAt, 0);
+              await evaluateSubscriptions(ctx).catch(() => 0);
               ctx.invalidateQueries();
               const boards = await loadBoards(ctx);
               return {
@@ -2696,6 +3168,7 @@ export const Actions = {
 
         if (SELF_SOURCES[args.key]) {
           const name = await upsertSelfBoard(ctx, args.key, fetchedAt);
+          await evaluateSubscriptions(ctx).catch(() => 0);
           ctx.invalidateQueries();
           const boards = await loadBoards(ctx);
           return {
@@ -3004,6 +3477,295 @@ export const Actions = {
           createdAt: r.createdAt,
         })),
       };
+    },
+  }),
+
+  getEvents: defineAction({
+    description:
+      "跨平台事件聚合：把当前各榜单前 20 名里同一件事的条目聚成事件卡（按标题稀有字组匹配），返回事件标题、上榜榜单数、最佳名次和各榜条目，按覆盖榜单数与名次排序。",
+    request: z.object({}),
+    response: z.object({
+      events: z.array(
+        z.object({
+          title: z.string(),
+          boardCount: z.number(),
+          bestRank: z.number(),
+          items: z.array(
+            z.object({
+              boardKey: z.string(),
+              boardName: z.string(),
+              subtitle: z.string(),
+              source: boardSchema.shape.source,
+              updateTime: z.string(),
+              rank: z.number(),
+              title: z.string(),
+              hot: z.string(),
+              url: z.string(),
+              prevRank: z.number().nullable(),
+            }),
+          ),
+        }),
+      ),
+      generatedAt: z.number(),
+    }),
+    async handler(ctx) {
+      const boards = await loadBoards(ctx);
+      return {
+        events: clusterEvents(boards).map(({ score: _score, ...event }) => event),
+        generatedAt: Date.now(),
+      };
+    },
+  }),
+
+  getItemTrend: defineAction({
+    description:
+      "取某条榜单条目近 7 天的趋势记录（每次刷新存的前 20 名快照）：返回时间、名次、热度序列，详情页画排名/热度曲线用。历史从趋势功能上线后开始积累。",
+    request: z.object({
+      boardKey: z.string().min(1).max(40),
+      title: z.string().trim().min(1).max(500),
+    }),
+    response: z.object({
+      points: z.array(
+        z.object({
+          t: z.number(),
+          rank: z.number(),
+          hot: z.string(),
+          hotValue: z.number(),
+        }),
+      ),
+      firstRecordedAt: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const since = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      const rows = await db
+        .select()
+        .from(schema.snapshots)
+        .where(
+          and(
+            eq(schema.snapshots.boardKey, args.boardKey),
+            gt(schema.snapshots.capturedAt, since),
+          ),
+        )
+        .orderBy(asc(schema.snapshots.capturedAt));
+      const points: { t: number; rank: number; hot: string; hotValue: number }[] = [];
+      for (const row of rows) {
+        try {
+          const items = JSON.parse(row.itemsJson) as {
+            rank: number;
+            title: string;
+            hot: string;
+            hotValue: number;
+          }[];
+          const hit = items.find((item) => item.title === args.title);
+          if (hit) {
+            points.push({
+              t: row.capturedAt,
+              rank: hit.rank,
+              hot: hit.hot,
+              hotValue: hit.hotValue ?? 0,
+            });
+          }
+        } catch {
+          // 快照解析不了就跳过这一份。
+        }
+      }
+      const first = await db
+        .select({ capturedAt: schema.snapshots.capturedAt })
+        .from(schema.snapshots)
+        .orderBy(asc(schema.snapshots.capturedAt))
+        .limit(1);
+      return { points, firstRecordedAt: first[0]?.capturedAt ?? null };
+    },
+  }),
+
+  getMine: defineAction({
+    description:
+      "个人频道与订阅预警数据：关注的榜单、全部可选榜单、关键词订阅列表和最近的站内预警（含未读数）。",
+    request: z.object({}),
+    response: z.object({
+      favoriteKeys: z.array(z.string()),
+      boardOptions: z.array(
+        z.object({
+          key: z.string(),
+          name: z.string(),
+          subtitle: z.string(),
+          category: z.string(),
+        }),
+      ),
+      subscriptions: z.array(
+        z.object({
+          id: z.number(),
+          keyword: z.string(),
+          boardKey: z.string(),
+          boardName: z.string(),
+          maxRank: z.number(),
+          enabled: z.boolean(),
+          createdAt: z.number(),
+        }),
+      ),
+      alerts: z.array(
+        z.object({
+          id: z.number(),
+          keyword: z.string(),
+          boardKey: z.string(),
+          boardName: z.string(),
+          title: z.string(),
+          rank: z.number(),
+          url: z.string(),
+          createdAt: z.number(),
+          read: z.boolean(),
+        }),
+      ),
+      unreadAlerts: z.number(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const favoriteKeys = await getFavoriteKeys(ctx);
+      const seen = new Set<string>();
+      const boardOptions = PLAN_CATALOG.filter((entry) => {
+        if (entry.externalUrl || seen.has(entry.key)) return false;
+        seen.add(entry.key);
+        return true;
+      }).map((entry) => ({
+        key: entry.key,
+        name: entry.name,
+        subtitle: entry.subtitle,
+        category: entry.category,
+      }));
+      const nameOf = (key: string) => {
+        const entry = PLAN_CATALOG.find((e) => e.key === key);
+        return entry ? `${entry.name} · ${entry.subtitle}` : key;
+      };
+      const subs = await db
+        .select()
+        .from(schema.subscriptions)
+        .orderBy(desc(schema.subscriptions.id));
+      const alertRows = await db
+        .select()
+        .from(schema.alerts)
+        .orderBy(desc(schema.alerts.id))
+        .limit(50);
+      return {
+        favoriteKeys,
+        boardOptions,
+        subscriptions: subs.map((sub) => ({
+          id: sub.id,
+          keyword: sub.keyword,
+          boardKey: sub.boardKey,
+          boardName: sub.boardKey ? nameOf(sub.boardKey) : "全部榜单",
+          maxRank: sub.maxRank,
+          enabled: sub.enabled === 1,
+          createdAt: sub.createdAt,
+        })),
+        alerts: alertRows.map((alert) => ({
+          id: alert.id,
+          keyword: alert.keyword,
+          boardKey: alert.boardKey,
+          boardName: alert.boardName,
+          title: alert.title,
+          rank: alert.rank,
+          url: alert.url,
+          createdAt: alert.createdAt,
+          read: alert.readAt !== null,
+        })),
+        unreadAlerts: alertRows.filter((a) => a.readAt === null).length,
+      };
+    },
+  }),
+
+  toggleFavorite: defineAction({
+    description:
+      "关注或取消关注一个榜单（个人频道）：关注后在「我的」页签按关注顺序展示。仅站主可改。",
+    request: z.object({ key: z.string().min(1).max(40) }),
+    response: z.object({ favoriteKeys: z.array(z.string()) }),
+    async handler(ctx, args) {
+      assertOwner(ctx, "修改个人频道");
+      const current = await getFavoriteKeys(ctx);
+      const next = current.includes(args.key)
+        ? current.filter((key) => key !== args.key)
+        : [...current, args.key];
+      await setFavoriteKeys(ctx, next);
+      ctx.invalidateQueries();
+      return { favoriteKeys: next };
+    },
+  }),
+
+  createSubscription: defineAction({
+    description:
+      "新建关键词订阅预警：每次刷新后扫描榜单，标题含关键词且名次在上限内就生成站内预警（同条每天只报一次）。boardKey 为空表示全部榜单。仅站主可建，建后立即按当前榜单扫一遍。",
+    request: z.object({
+      keyword: z.string().trim().min(1).max(60),
+      boardKey: z.string().max(40).default(""),
+      maxRank: z.number().int().min(1).max(50).default(10),
+    }),
+    response: z.object({ id: z.number(), alertCount: z.number() }),
+    async handler(ctx, args) {
+      assertOwner(ctx, "新建订阅");
+      const db = ctx.db<typeof schema>();
+      const inserted = await db
+        .insert(schema.subscriptions)
+        .values({
+          keyword: args.keyword,
+          boardKey: args.boardKey,
+          maxRank: args.maxRank,
+          enabled: 1,
+          createdAt: Date.now(),
+        })
+        .returning({ id: schema.subscriptions.id });
+      const alertCount = await evaluateSubscriptions(ctx).catch(() => 0);
+      ctx.invalidateQueries();
+      return { id: inserted[0]?.id ?? 0, alertCount };
+    },
+  }),
+
+  deleteSubscription: defineAction({
+    description: "删除一条关键词订阅（已生成的预警保留）。仅站主可删。",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      assertOwner(ctx, "删除订阅");
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.subscriptions)
+        .where(eq(schema.subscriptions.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  toggleSubscription: defineAction({
+    description: "启用或停用一条关键词订阅。仅站主可改。",
+    request: z.object({
+      id: z.number().int().positive(),
+      enabled: z.boolean(),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      assertOwner(ctx, "修改订阅");
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.subscriptions)
+        .set({ enabled: args.enabled ? 1 : 0 })
+        .where(eq(schema.subscriptions.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  markAlertsRead: defineAction({
+    description: "把全部站内预警标为已读。仅站主可改。",
+    request: z.object({}),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx) {
+      assertOwner(ctx, "标记预警已读");
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.alerts)
+        .set({ readAt: Date.now() })
+        .where(isNull(schema.alerts.readAt));
+      ctx.invalidateQueries();
+      return { ok: true };
     },
   }),
 
