@@ -28,4 +28,16 @@ export const aiContracts = definePrivilegedContracts({
     }),
     timeoutMs: 20000,
   },
+  // 快手/魔搭：服务端 fetch 实测经常 12 秒以上不回响应头（快手甚至
+  // 25 秒无响应），同一接口 curl 约 4 秒返回。同样只打固定接口，
+  // key 是白名单枚举，不接受外部 URL。
+  fetchSlow: {
+    request: z.object({ key: z.enum(["kuaishou", "modelscope"]) }),
+    response: z.object({
+      ok: z.boolean(),
+      body: z.string(),
+      error: z.string(),
+    }),
+    timeoutMs: 20000,
+  },
 });
