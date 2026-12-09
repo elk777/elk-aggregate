@@ -130,3 +130,14 @@ Imagery not needed: a text hot-list aggregator; board identity is typographic (n
 - Verified with the registered `custom.github` connector: `GET /user` 200 (login elk777), `GET /repos/elk777/elk-aggregate` 200 (public, size 0, default branch main), `GET .../contents/` 404 `This repository is empty.`
 - Write probe `PUT .../contents/README.md` again returned HTTP 403 `Resource not accessible by personal access token` with `x-accepted-github-permissions: contents=write`. So the token currently stored in the connector still does not have Contents Read and write on elk-aggregate (user screenshot shows Repository access correctly set to elk777/elk-aggregate, but Permissions entries visible are Read-only; Contents must be set to Read and write, and a regenerated token must be re-filled through the secure capture page before retrying).
 - No artifact code changed in this retry; repo remains empty until a token with Contents write is stored.
+
+## Amendment 2026-12-09 17:48 CST: 新 token 推送成功
+- User supplied a new token via secure capture (`我给你新的token`). Verified write access: Contents PUT initialized the empty repo (Git Data blobs on an empty repo return 409 `Git Repository is empty`, so initialization via Contents API is required first), then all 29 source files were pushed via Git Data API as a single orphan commit `2e8f373c30b400a4080849ec931f3784f74fc48e` on main (force-updated ref), https://github.com/elk777/elk-aggregate/commit/2e8f373c30b400a4080849ec931f3784f74fc48e
+- Verified via recursive tree: exactly 29 files, no `.env`/`server/.env`/`app.db*`/node_modules/build outputs; secret-pattern scan clean before push (`.env.example` AI_API_KEY empty).
+- Future changes sync to https://github.com/elk777/elk-aggregate.git; user clones to local folder.
+
+## Amendment 2026-12-09: AI 大事独立板块 + 概述只显示「正在整理描述」+ 强制中文解释
+- User request: `把ai大事这块单独拆出一个板块去展示，现在最底下呢，不好查看，而且进行 AI概述页的时候，直接展示 正在整理描述即可， 不需要展示什么模型啥的， 而且展示的内容必须是中文解释的，就算是国外信息也要整理成中文的`
+- UI: 顶部页签新增「AI 大事」（精选 9 源之后），点开单独展示每日/每周大事与源巡检，页面底部不再放推送区；板块内可立即生成今日/本周大事和源巡检。搜索等处「推送」说法统一为 AI 大事。
+- 概述页：整理中只显示「正在整理描述…」，不再展示模型名/并行调用说明；概述头部去掉模型署名，失败提示改为「概述整理失败，可重试或点原站看原文」（不露模型与调用细节）；AI 大事正文去掉模型署名，旧推送展示时也剥掉。
+- 中文解释：概述与每日/每周大事提示词都要求全部简体中文，国外标题/材料先翻译理解再用中文说明，专有名词可保留原文但须中文说明；服务端校验整理结果中文字符数，不足不缓存不展示。概述缓存键换为 zh2 前缀，旧缓存（国外条目可能英文）不再展示、重新整理生成中文版，搜索也只返回 zh2 概述。

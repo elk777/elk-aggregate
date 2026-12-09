@@ -2099,7 +2099,18 @@ type SummaryOut = z.infer<typeof summarySchema>;
 type SummaryResponse = z.infer<typeof summaryResponse>;
 
 function summaryCacheKey(boardKey: string, title: string, url: string): string {
-  return JSON.stringify([boardKey, title, url]);
+  // zh2：概述强制简体中文解释后换缓存键，旧缓存（国外条目可能是英文）
+  // 不再展示，重新整理生成中文版。
+  return `zh2:${JSON.stringify([boardKey, title, url])}`;
+}
+
+function chineseCharCount(text: string): number {
+  return (text.match(/[\u4e00-\u9fff]/g) ?? []).length;
+}
+
+// 旧推送正文末尾带模型署名，展示时去掉（用户不看模型信息）。
+function stripModelMention(body: string): string {
+  return body.replace(/由\s*[A-Za-z0-9][A-Za-z0-9._-]*\s*整理/g, "整理");
 }
 
 async function loadCachedSummary(
@@ -2212,6 +2223,7 @@ function buildSummaryPrompt(
   // JSON 格式会让思考膨胀到正文为空（2026-12-08 实测），分行标签最稳。
   return [
     "你是热榜编辑。只根据标题和参考材料写概述，让读者不点原站也大概知道讲什么；不编造材料里没有的人名、数字、时间、引语、原因，材料不足就明说仅凭标题能确认什么、细节需点原站。参考材料可能无关或过时，只用与标题直接相关的内容。",
+    "全部用简体中文解释：标题或参考材料是英文等外文时，先理解并翻译成中文再说明，不要照抄外文句子、不要输出整句英文；公司、产品、项目等专有名词可保留原文，但要用中文说明它是什么、发生了什么。",
     "",
     `榜单：${board.name}${board.subtitle ? ` ${board.subtitle}` : ""}第 ${item.rank} 名${item.hot ? `，热度 ${item.hot}` : ""}，更新于 ${board.updateTime || "未知"}`,
     `标题：${item.title}`,
@@ -2301,11 +2313,12 @@ function generateSummary(
         spaceDir: ctx.spaceDir,
         singleModel,
       });
-    } catch (e) {
+    } catch {
+      // 失败原因不展示给用户（不露模型/调用细节），只给可重试的提示。
       return {
         ok: false,
         status: "error",
-        note: `AI 概述生成失败：${e instanceof Error ? e.message : "未知错误"}`,
+        note: "概述整理失败，可重试或点原站看原文。",
         summary: cached,
       };
     }
@@ -2313,7 +2326,7 @@ function generateSummary(
       return {
         ok: false,
         status: "error",
-        note: `AI 概述生成失败：${result.error}`,
+        note: "概述整理失败，可重试或点原站看原文。",
         summary: cached,
       };
     }
@@ -2322,7 +2335,20 @@ function generateSummary(
       return {
         ok: false,
         status: "error",
-        note: "AI 返回的内容无法解析成概述，可重试或点原站看原文。",
+        note: "概述整理失败，可重试或点原站看原文。",
+        summary: cached,
+      };
+    }
+    // 展示内容必须是中文解释：整理结果几乎没有中文就不缓存、不展示。
+    if (
+      chineseCharCount(
+        `${parsed.overview}${parsed.happened}${parsed.whyHot}${parsed.views}${parsed.points.join("")}`,
+      ) < 8
+    ) {
+      return {
+        ok: false,
+        status: "error",
+        note: "概述整理失败，可重试或点原站看原文。",
         summary: cached,
       };
     }
@@ -2516,7 +2542,7 @@ export const Actions = {
             like(schema.summaries.views, likeKw),
           ),
         )
-        .limit(30);
+        .limit(60);
       const boardNameOf = (key: string) =>
         boards.find((b) => b.key === key)?.name ??
         PLAN_CATALOG.find((entry) => entry.key === key)?.name ??
@@ -2529,7 +2555,11 @@ export const Actions = {
         .limit(20);
       return {
         items,
-        summaries: summaryRows.map((r) => ({
+        // 只展示中文版概述缓存（zh2），旧缓存不再露出。
+        summaries: summaryRows
+          .filter((r) => r.cacheKey.startsWith("zh2:"))
+          .slice(0, 30)
+          .map((r) => ({
           boardKey: r.boardKey,
           boardName: boardNameOf(r.boardKey),
           title: r.title,
@@ -2540,7 +2570,7 @@ export const Actions = {
           id: r.id,
           kind: r.kind,
           title: r.title,
-          excerpt: r.body.replace(/\s+/g, " ").slice(0, 160),
+          excerpt: stripModelMention(r.body).replace(/\s+/g, " ").slice(0, 160),
           createdAt: r.createdAt,
         })),
       };
@@ -2696,7 +2726,7 @@ export const Actions = {
 
   getItemSummary: defineAction({
     description:
-      "取某条热榜条目的 AI 概述（详情页用）：先读 24 小时缓存，没有或 force=true 时先搜参考材料，再并行调用用户中转站 AI_MODEL 的模型竞速（默认 deepseek-v4.1-flash-1017、deepseek-v4.1-flash、glm-5.3-flash，谁先成功用谁，配置见 .env.example）生成概述/发生了什么/为什么火/各方说法/要点并缓存；条目必须在当前榜单缓存里，失败时返回 error 状态和原因、不编造内容。",
+      "取某条热榜条目的 AI 概述（详情页用）：先读 24 小时缓存，没有或 force=true 时先搜参考材料再整理生成概述/发生了什么/为什么火/各方说法/要点并缓存，全部用简体中文解释（国外信息也翻译成中文说明）；条目必须在当前榜单缓存里，失败时返回 error 状态、不编造内容。",
     request: z.object({
       boardKey: z.string().min(1).max(40),
       title: z.string().trim().min(1).max(500),
@@ -2816,7 +2846,7 @@ export const Actions = {
 
   generateDigest: defineAction({
     description:
-      "生成一条定时推送并写入展示区：daily=AI 每日大事、weekly=AI 每周大事（基于当前 AI 相关榜单标题用中转站模型整理，不编造标题外细节）、health=源巡检（覆盖/失败/停更清单，不调模型）。同日同类已生成则不重复。",
+      "生成一条 AI 大事并写入 AI 大事板块：daily=AI 每日大事、weekly=AI 每周大事（基于当前 AI 相关榜单标题整理，全部中文解释、不编造标题外细节）、health=源巡检（覆盖/失败/停更清单）。同日同类已生成则不重复。",
     request: z.object({ kind: z.enum(["daily", "weekly", "health"]) }),
     response: z.object({
       ok: z.boolean(),
@@ -2883,6 +2913,7 @@ export const Actions = {
         const prompt = [
           `你是 AI 行业编辑。根据下面${args.kind === "daily" ? "今天" : "本周"}各 AI 榜单的标题，整理一份${args.kind === "daily" ? "每日" : "每周"}大事简报。`,
           "只依据标题写，不编造标题里没有的数字、人名、时间、结论；同一件事在多个榜出现就合并成一条并注明多榜在榜。纯文本输出，不要 markdown 符号：先用一句话总览，然后 5-8 条大事，每条一行「标题：一两句说明」，最后一段「趋势观察：」基于标题归纳并说明是归纳。",
+          "全部用简体中文解释：国外榜单的英文等外文标题要翻译成中文再说明，不要照抄外文标题、不要输出整句英文；公司、产品、项目等专有名词可保留原文，但要用中文说明它是什么、发生了什么。",
           "",
           lines.join("\n\n"),
         ].join("\n");
@@ -2893,18 +2924,17 @@ export const Actions = {
             spaceDir: ctx.spaceDir,
             singleModel: false,
           });
-        } catch (e) {
-          return {
-            ok: false,
-            id: null,
-            title,
-            note: `生成失败：${e instanceof Error ? e.message : "未知错误"}`,
-          };
+        } catch {
+          return { ok: false, id: null, title, note: "整理失败，请稍后重试" };
         }
-        if (!result.ok || !result.content.trim()) {
-          return { ok: false, id: null, title, note: `生成失败：${result.error || "模型返回空内容"}` };
+        if (
+          !result.ok ||
+          !result.content.trim() ||
+          chineseCharCount(result.content) < 20
+        ) {
+          return { ok: false, id: null, title, note: "整理失败，请稍后重试" };
         }
-        body = `${result.content.trim()}\n\n（基于 ${dateText} 各 AI 榜单标题由 ${result.model} 整理，细节以原站为准。）`;
+        body = `${result.content.trim()}\n\n（基于 ${dateText} 各 AI 榜单标题整理，细节以原站为准。）`;
       }
 
       const inserted = await db
@@ -2970,7 +3000,7 @@ export const Actions = {
           id: r.id,
           kind: r.kind,
           title: r.title,
-          body: r.body,
+          body: stripModelMention(r.body),
           createdAt: r.createdAt,
         })),
       };

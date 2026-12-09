@@ -395,8 +395,7 @@ function ItemDetail({
             <h2 className="text-lg font-bold text-[var(--text)]">AI 概述</h2>
             {summary && (
               <span className="text-xs text-[var(--dim)]">
-                {summary.model} · {clockText(summary.generatedAt)} 生成
-                {data?.status === "cached" ? " · 已缓存" : ""}
+                {clockText(summary.generatedAt)} 整理
               </span>
             )}
           </header>
@@ -404,8 +403,7 @@ function ItemDetail({
           {busy && !summary ? (
             <p className="mt-4 flex items-center gap-2 text-[15px] leading-relaxed text-[var(--dim)]" role="status">
               <RefreshIcon spinning />
-              AI 正在整理概述，deepseek-v4.1-flash-1017、deepseek-v4.1-flash、glm-5.3-flash
-              三个模型并行调用，谁先返回用谁，一般几秒到十几秒…
+              正在整理描述…
             </p>
           ) : summary ? (
             <div className="mt-3">
@@ -473,8 +471,8 @@ function ItemDetail({
           </p>
         )}
         <p className="mt-4 text-xs leading-relaxed text-[var(--dim)]">
-          概述由 AI 根据标题和公开搜索摘要整理，可能有误或滞后，重要信息以原站原文为准。同一条概述缓存
-          24 小时，点「重新生成」才会再次调用模型。
+          概述根据标题和公开搜索摘要整理，可能有误或滞后，重要信息以原站原文为准。同一条概述缓存
+          24 小时，点「重新生成」才会重新整理。
         </p>
 
         {/* 底部操作栏吸底：手机上拇指不用够到页面中间，读完概述直接跳原站。 */}
@@ -522,7 +520,7 @@ const KIND_LABEL: Record<Digest["kind"], string> = {
   daily: "AI 每日大事",
   weekly: "AI 每周大事",
   health: "源巡检",
-  custom: "定时推送",
+  custom: "AI 大事",
 };
 
 function DigestSection() {
@@ -548,10 +546,10 @@ function DigestSection() {
   const list = digests.data?.digests ?? [];
 
   return (
-    <section className="mt-8">
-      <h2 className="text-lg font-bold text-[var(--text)]">定时任务推送</h2>
-      <p className="mt-1 text-sm text-[var(--dim)]">
-        AI 每日大事每天早上、每周大事和源巡检每周一由定时任务生成推到这里，也可以立即生成。
+    <section className="mt-4">
+      <h2 className="text-xl font-bold text-[var(--text)]">AI 大事</h2>
+      <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+        每日大事每天早上更新，每周大事和源巡检每周一更新；国外信息也会整理成中文说明。也可以立即生成。
       </p>
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <button
@@ -565,13 +563,21 @@ function DigestSection() {
         <button
           type="button"
           disabled={generate.isPending}
+          onClick={() => generate.mutate("weekly")}
+          className="min-h-10 rounded-full bg-[var(--surface)] px-4 py-2 text-sm font-medium text-[var(--text)] active:bg-black/[0.06] disabled:opacity-60 dark:active:bg-white/10"
+        >
+          生成本周 AI 大事
+        </button>
+        <button
+          type="button"
+          disabled={generate.isPending}
           onClick={() => generate.mutate("health")}
           className="min-h-10 rounded-full bg-[var(--surface)] px-4 py-2 text-sm font-medium text-[var(--text)] active:bg-black/[0.06] disabled:opacity-60 dark:active:bg-white/10"
         >
           立即源巡检
         </button>
         {generate.isPending && (
-          <span className="text-sm text-[var(--dim)]" role="status">生成中…</span>
+          <span className="text-sm text-[var(--dim)]" role="status">正在整理描述…</span>
         )}
         {genNote && !generate.isPending && (
           <span className="text-sm text-[var(--dim)]" role="status">{genNote}</span>
@@ -579,7 +585,7 @@ function DigestSection() {
       </div>
       {list.length === 0 ? (
         <p className="mt-3 rounded-[var(--radius)] bg-[var(--surface)] p-4 text-sm text-[var(--dim)]">
-          还没有推送。点上面的「生成今日 AI 大事」可立即生成一条，定时任务也会按计划推送。
+          还没有 AI 大事。点上面的「生成今日 AI 大事」可立即生成一条，之后每天早上自动更新。
         </p>
       ) : (
         <div className="mt-3 flex flex-col gap-3">
@@ -598,7 +604,7 @@ function DigestSection() {
                 </span>
                 <button
                   type="button"
-                  aria-label={`删除推送：${d.title}`}
+                  aria-label={`删除这条：${d.title}`}
                   disabled={remove.isPending}
                   onClick={() => remove.mutate(d.id)}
                   className="-my-1 shrink-0 px-2 py-1 text-sm text-[var(--dim)] hover:text-[var(--accent)] disabled:opacity-50"
@@ -650,7 +656,7 @@ function SearchResults({
   if (pending) {
     return (
       <p className="mt-6 rounded-[var(--radius)] bg-[var(--surface)] p-4 text-[15px] text-[var(--text)]" role="status">
-        正在搜全部榜单、AI 概述和推送…
+        正在搜全部榜单、AI 概述和 AI 大事…
       </p>
     );
   }
@@ -660,7 +666,7 @@ function SearchResults({
   if (items.length === 0 && summaries.length === 0 && digests.length === 0) {
     return (
       <p className="mt-6 rounded-[var(--radius)] bg-[var(--surface)] p-4 text-[15px] text-[var(--text)]">
-        没有找到包含“{keyword}”的榜单条目、AI 概述或推送。
+        没有找到包含“{keyword}”的榜单条目、AI 概述或 AI 大事。
       </p>
     );
   }
@@ -757,7 +763,7 @@ function SearchResults({
       )}
       {digests.length > 0 && (
         <section className="rounded-[var(--radius)] bg-[var(--surface)] p-4 shadow-[0_1px_2px_rgba(16,18,29,0.06)]">
-          <h2 className="text-lg font-bold text-[var(--text)]">定时推送里提到</h2>
+          <h2 className="text-lg font-bold text-[var(--text)]">AI 大事里提到</h2>
           <ul className="mt-2 flex flex-col gap-2">
             {digests.map((hit) => (
               <li key={hit.id}>
@@ -803,7 +809,7 @@ export function App() {
       ? ("pinned" as const)
       : view === "all"
         ? ("all" as const)
-        : view === "missing"
+        : view === "missing" || view === "ai-digest"
           ? ("none" as const)
           : ("category" as const);
   const boardsQuery = useQuery({
@@ -892,6 +898,7 @@ export function App() {
 
   const { visible, planCards } = useMemo(() => {
     const all = data?.boards ?? [];
+    if (view === "ai-digest") return { visible: [] as Board[], planCards: [] as PlanEntry[] };
     if (view === "all") return { visible: all, planCards: [] as PlanEntry[] };
     if (view === "pinned") {
       const pinnedKeys = new Set(all.filter((b) => b.pinned).map((b) => b.key));
@@ -920,6 +927,7 @@ export function App() {
 
   const tabs: { id: string; label: string }[] = [
     { id: "pinned", label: "精选 9 源" },
+    { id: "ai-digest", label: "AI 大事" },
     { id: "all", label: "全部榜单" },
     ...CATEGORIES.map((c) => ({ id: c, label: c })),
     {
@@ -941,8 +949,8 @@ export function App() {
               type="search"
               enterKeyHint="search"
               autoComplete="off"
-              aria-label="搜索热榜标题、AI 概述和推送"
-              placeholder="搜榜单、概述、推送，如 AI"
+              aria-label="搜索热榜标题、AI 概述和 AI 大事"
+              placeholder="搜榜单、概述、AI 大事"
               value={keyword}
               onChange={(e) => setKeyword(e.target.value.trim())}
               className="min-h-11 min-w-0 flex-1 rounded-full bg-[var(--surface)] px-4 py-2.5 text-base text-[var(--text)] outline-none placeholder:text-[var(--dim)] sm:max-w-72"
@@ -1003,7 +1011,7 @@ export function App() {
               ? `缓存 ${clockText(data.fetchedAt)} 更新（${ageText(data.fetchedAt, now)}）`
               : "暂无缓存，点全部刷新拉取"}
           <span className="hidden sm:inline"> · 每 15 分钟定时刷新</span>
-          {keyword && !searchQuery.isPending && ` · “${keyword}”命中 ${matchCount} 条（榜单/概述/推送）`}
+          {keyword && !searchQuery.isPending && ` · “${keyword}”命中 ${matchCount} 条（榜单/概述/AI 大事）`}
           {note && <span className="block text-[var(--text)] sm:inline"> {note}</span>}
         </p>
 
@@ -1014,6 +1022,8 @@ export function App() {
             pending={searchQuery.isPending}
             onSelect={selectItem}
           />
+        ) : view === "ai-digest" ? (
+          <DigestSection />
         ) : boardsQuery.isError ? (
           <p className="mt-6 rounded-[var(--radius)] bg-[var(--surface)] p-4 text-[15px] text-[var(--text)]">
             读取热榜失败，点上面的「全部刷新」重试。
@@ -1044,8 +1054,6 @@ export function App() {
             ))}
           </div>
         )}
-
-        <DigestSection />
 
         <details className="mt-8">
           <summary className="min-h-10 cursor-pointer py-2 text-sm font-medium text-[var(--dim)]">
