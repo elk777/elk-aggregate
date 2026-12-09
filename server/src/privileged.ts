@@ -47,6 +47,18 @@ export const aiContracts = definePrivilegedContracts({
     }),
     timeoutMs: 20000,
   },
+  // 快手/魔搭：服务端 fetch 实测经常 12 秒以上不回响应头（快手甚至
+  // 25 秒无响应），同一接口 curl 约 4 秒返回。同样只打固定接口，
+  // key 是白名单枚举，不接受外部 URL。
+  fetchSlow: {
+    request: z.object({ key: z.enum(["kuaishou", "modelscope"]) }),
+    response: z.object({
+      ok: z.boolean(),
+      body: z.string(),
+      error: z.string(),
+    }),
+    timeoutMs: 20000,
+  },
 });
 
 interface AiConfig {
@@ -266,15 +278,68 @@ function callViaConnector(
   });
 }
 
+const CURL_UA =
+  "user-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+
+// curl 直连固定接口（36氪/快手/魔搭的服务端 fetch 被上游按 TLS 指纹
+// 拖住或重置，curl 能通）。有正文就返回，由调用方校验完整性——
+// 36氪 gateway 发完正文直接断连接，curl 报 18 但正文是完整 JSON。
+function curlFetch(
+  args: string[],
+  opts: { stopAfterBytes?: number } = {},
+): Promise<{ ok: boolean; body: string; error: string }> {
+  return new Promise((resolve) => {
+    // --compressed 实测明显提速：快手 14.6s→3.1s、魔搭 12.8s→6.3s
+    // （上游对不带压缩的请求传全量明文且更慢）。
+    const child = spawn("curl", ["--compressed", ...args]);
+    let settled = false;
+    const finish = (result: { ok: boolean; body: string; error: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    const stdoutChunks: Buffer[] = [];
+    let stdoutLength = 0;
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutChunks.push(chunk);
+      stdoutLength += chunk.length;
+      if (stdoutLength > 2_000_000) child.kill("SIGKILL");
+      // 快手热榜段在页面前段，读够就停，不等整页传完。
+      if (opts.stopAfterBytes && stdoutLength >= opts.stopAfterBytes) {
+        child.kill("SIGKILL");
+        finish({
+          ok: true,
+          body: Buffer.concat(stdoutChunks).toString("utf8"),
+          error: "",
+        });
+      }
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.on("error", (err) =>
+      finish({ ok: false, body: "", error: `curl 不可用：${err.message}` }),
+    );
+    child.on("close", (code) => {
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      if (!stdout.trim()) {
+        finish({
+          ok: false,
+          body: "",
+          error: stderr.trim().slice(0, 200) || `curl 退出码 ${code}`,
+        });
+        return;
+      }
+      finish({ ok: true, body: stdout, error: "" });
+    });
+  });
+}
+
 export const aiHandlers = definePrivilegedHandlers(aiContracts, {
   async fetch36kr() {
-    const body = JSON.stringify({
-      partner_id: "web",
-      timestamp: Date.now(),
-      param: { siteId: 1, platformId: 2 },
-    });
-    return new Promise((resolve) => {
-      const child = spawn("curl", [
+    const attempt = () =>
+      curlFetch([
         "-sS",
         "-m",
         "12",
@@ -288,40 +353,51 @@ export const aiHandlers = definePrivilegedHandlers(aiContracts, {
         "-H",
         "origin: https://36kr.com",
         "-H",
-        "user-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        CURL_UA,
         "-d",
-        body,
+        JSON.stringify({
+          partner_id: "web",
+          timestamp: Date.now(),
+          param: { siteId: 1, platformId: 2 },
+        }),
       ]);
-      const stdoutChunks: Buffer[] = [];
-      let stdoutLength = 0;
-      let stderr = "";
-      child.stdout.on("data", (chunk: Buffer) => {
-        stdoutChunks.push(chunk);
-        stdoutLength += chunk.length;
-        if (stdoutLength > 2_000_000) child.kill("SIGKILL");
-      });
-      child.stderr.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
-      });
-      child.on("error", (err) =>
-        resolve({ ok: false, body: "", error: `curl 不可用：${err.message}` }),
+    const first = await attempt();
+    // 直连偶发空响应时重试一次，避免动不动就降级到滞后的中转源。
+    return first.ok ? first : attempt();
+  },
+
+  async fetchSlow(args) {
+    if (args.key === "kuaishou") {
+      return curlFetch(
+        [
+          "-sS",
+          "-m",
+          "20",
+          "https://www.kuaishou.com/?isHome=1",
+          "-H",
+          "referer: https://www.kuaishou.com/",
+          "-H",
+          CURL_UA,
+        ],
+        { stopAfterBytes: 140_000 },
       );
-      child.on("close", (code) => {
-        // 36氪 gateway 会在正文发完后直接断连接，curl 报 18
-        // (transfer closed) 但正文是完整 JSON；有正文就返回，
-        // 由调用方 JSON.parse 校验完整性。
-        const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-        if (!stdout.trim()) {
-          resolve({
-            ok: false,
-            body: "",
-            error: stderr.trim().slice(0, 200) || `curl 退出码 ${code}`,
-          });
-          return;
-        }
-        resolve({ ok: true, body: stdout, error: "" });
-      });
-    });
+    }
+    return curlFetch([
+      "-sS",
+      "-m",
+      "20",
+      "-X",
+      "PUT",
+      "https://modelscope.cn/api/v1/models",
+      "-H",
+      "content-type: application/json",
+      "-H",
+      "referer: https://modelscope.cn/models",
+      "-H",
+      CURL_UA,
+      "-d",
+      JSON.stringify({ PageSize: 50, PageNumber: 1, SortBy: "Default" }),
+    ]);
   },
 
   async generateSummary(args) {
