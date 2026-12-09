@@ -1,0 +1,25 @@
+# 本地密钥，永远不要提交（配置模板见 .env.example）
+.env
+server/.env
+
+# 依赖与构建产物
+node_modules/
+.bun-cache/
+client/dist/
+client/dist-cvm/
+server/dist/
+*.tsbuildinfo
+client/.tsbuildinfo.client
+server/.tsbuildinfo.server
+
+# 运行时数据与缓存（榜单缓存、AI 概述缓存都在 app.db 里，不进仓库）
+app.db
+app.db-shm
+app.db-wal
+
+# Muse 运行时目录
+.harness/
+.space-build/
+.space-build-cvm/
+audits/
+.xmds-icon

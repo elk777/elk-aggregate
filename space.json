@@ -1,0 +1,15 @@
+{
+  "description": "A refreshable hot-list aggregator: vvhan for boards it still updates, self-hosted direct platform fetches (DailyHotApi-style) for stale/missing ones, with caching and a receiving interface for scheduled tasks.",
+  "entry": "client/dist/index.html",
+  "managedCronJobs": [
+    "ke-shua-xin-re-bang-refresh",
+    "ke-shua-xin-re-bang-digest-daily",
+    "ke-shua-xin-re-bang-digest-weekly",
+    "ke-shua-xin-re-bang-health-weekly",
+    "ke-shua-xin-re-bang-prewarm"
+  ],
+  "name": "可刷新热榜",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "ke-shua-xin-re-bang"
+}

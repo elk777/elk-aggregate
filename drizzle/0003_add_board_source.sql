@@ -1,0 +1,1 @@
+ALTER TABLE boards ADD COLUMN source TEXT NOT NULL DEFAULT 'vvhan';
