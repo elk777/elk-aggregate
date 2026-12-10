@@ -44,13 +44,24 @@ cd elk-aggregate
 cp .env.example .env   # 填 OWNER_TOKEN、AI_API_KEY，域名按需填
 npm install            # 或 bun install
 npm run dev            # 开发模式，http://localhost:8787
-# 生产模式：
-npm run build && npm run start
+# 生产模式（独立版，见下方说明）：
+npm run build
+HOSTNAME=0.0.0.0 PORT=8787 npm start
+# 等价于：HOSTNAME=0.0.0.0 PORT=8787 node .next/standalone/server.js
+# 也可以用 PM2：pm2 start ecosystem.config.cjs
 ```
 
-首次打开榜单为空时会自动全量刷新（约 1 分钟），之后定时任务
-每 5 分钟只刷到期的榜。本地已有 `app.db` 会直接复用（概述缓存、
-历史快照都在里面），没有则新建 `data/app.db`。
+生产模式不要用 `next start`：`next.config.mjs` 是
+`output: "standalone"`，`next start` 与独立版冲突会直接报错，
+只能跑构建产物 `.next/standalone/server.js`（`npm start` 已
+指向它）。端口由启动环境变量 `PORT` 决定，`.env` 里的 `PORT`
+不会被 standalone 的 `server.js` 读取（详见下方宝塔部署一节）。
+`npm run build` 后 `postbuild` 会自动把 `.next/static` 和
+`public` 拷进 `.next/standalone/`，不用手动 cp。
+
+首次打开榜单为空时，点右上角刷新图标拉一次数据（约 1 分钟），
+之后定时任务每 5 分钟只刷到期的榜。本地已有 `app.db` 会直接
+复用（概述缓存、历史快照都在里面），没有则新建 `data/app.db`。
 
 ## 部署到云服务器（Docker，推荐）
 
@@ -128,6 +139,60 @@ docker run --rm -v elk-aggregate_hotlist-data:/data -v "$PWD":/backup \
 
 想把 Muse 里现有的数据搬过来：把现有的 `app.db` 拷进数据卷
 覆盖即可，服务启动时会自动识别已有数据库、不重复跑迁移。
+
+## 宝塔手动部署（不用 Docker）
+
+前提：服务器装好 Node 22 以上和 PM2，域名已备案并解析到服务器
+公网 IP（下例用 `zhire.lucky-elk.xyz`，换成自己的域名），
+安全组/防火墙放行 80、443。服务只监听本机 8787，由宝塔站点
+反代到域名并配 SSL。
+
+```bash
+git clone https://github.com/elk777/elk-aggregate.git
+cd elk-aggregate
+cp .env.example .env   # 填 OWNER_TOKEN、AI_API_KEY，
+                       # PUBLIC_API_BASE_URL=https://zhire.lucky-elk.xyz
+# 用官方 npm 源：淘宝镜像曾对 @tailwindcss/postcss 4.1.13 和
+# sharp 报 404，装不上。
+npm config set registry https://registry.npmjs.org
+# 不要加 --omit=optional：sharp 的预编译二进制走
+# optionalDependencies，跳过它 sharp 就装不上。
+npm install
+npm run build   # postbuild 会自动把 .next/static 和 public
+                # 拷进 .next/standalone/，不用手动 cp
+pm2 start ecosystem.config.cjs
+pm2 save
+curl http://127.0.0.1:8787/healthz
+# 返回 {"ok":true,...} 即正常
+```
+
+启动也可以不用 PM2 配置文件，在终端带环境变量直接起：
+
+```bash
+HOSTNAME=0.0.0.0 PORT=8787 node .next/standalone/server.js
+```
+
+注意端口的坑：`.env` 里的 `PORT` 不会被 standalone 的
+`server.js` 读取，端口必须走启动环境变量（上面的
+`ecosystem.config.cjs` 已写好 `HOSTNAME=0.0.0.0`、`PORT=8787`；
+仓库里还有内容相同的 ESM 版 `ecosystem.config.js`，但
+`package.json` 是 `"type": "module"`，老版本 PM2 加载 ESM
+配置会报 `require is not defined`，所以启动命令用 `.cjs` 版）。
+不传就默认监听 3000，会与服务器上已占 3000 的其他服务撞端口，
+报 `EADDRINUSE` 死循环重启。宝塔 PM2 管理器界面里配不了端口，
+所以要用 `ecosystem.config.cjs` 或终端带环境变量启动；另外
+宝塔 PM2 管理器是 www 用户、和终端 root 用户的 PM2 互相
+看不到，用哪个用户启动就在同一个用户下查看和重启。
+
+然后在宝塔里建站点 `zhire.lucky-elk.xyz`，反向代理目标填
+`http://127.0.0.1:8787`，并给站点配 SSL 证书。浏览器打开
+`https://zhire.lucky-elk.xyz`，首次打开榜单为空时点右上角
+刷新图标拉一次数据（约 1 分钟），之后定时任务每 5 分钟只刷
+到期的榜。最后打开网页「我的 → 服务器设置」，填 `.env` 里的
+`OWNER_TOKEN` 保存，就能用站主功能。
+
+更新代码时：`git pull && npm install && npm run build`，
+再 `pm2 restart zhire`（在启动它的那个用户下执行）。
 
 ## 源码同步
 
