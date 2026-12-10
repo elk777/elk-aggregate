@@ -1,4 +1,4 @@
-# 可刷新热榜 Next.js 全栈镜像：一个 Node 进程同时提供页面（Web+H5）、
+# 知热 ZhiRe Next.js 全栈镜像：一个 Node 进程同时提供页面（Web+H5）、
 # /actions 接口与进程内定时任务，SQLite 数据落在 /app/data 卷里。
 # 构建上下文是仓库根目录（见 docker-compose.yml）。
 FROM node:22-bookworm-slim AS deps
