@@ -19,6 +19,11 @@ export const boards = sqliteTable("boards", {
   source: text("source", { enum: ["vvhan", "self", "dailyhot", "official", "newsnow", "trends24"] })
     .notNull()
     .default("vvhan"),
+  // 单源下线开关与健康统计（源健康面板用）。
+  disabled: integer("disabled").notNull().default(0),
+  failureCount: integer("failure_count").notNull().default(0),
+  lastSuccessAt: integer("last_success_at"),
+  lastAttemptAt: integer("last_attempt_at"),
 });
 
 // AI 概述缓存：点榜单条目进详情页时生成，同一条 24 小时内直接读缓存，
@@ -47,6 +52,8 @@ export const digests = sqliteTable("digests", {
     .default("custom"),
   title: text("title").notNull(),
   body: text("body").notNull(),
+  // 大事里提到的榜单条目（JSON）：点开可跳对应榜单条目详情页。
+  itemsJson: text("items_json").notNull().default("[]"),
   createdAt: integer("created_at").notNull(),
 });
 
@@ -70,6 +77,21 @@ export const subscriptions = sqliteTable("subscriptions", {
   maxRank: integer("max_rank").notNull().default(10),
   enabled: integer("enabled").notNull().default(1),
   createdAt: integer("created_at").notNull(),
+  // 结构化订阅类型：普通关键词 / 行业 / 公司 / 人物（匹配口径见 actions）。
+  entityType: text("entity_type", { enum: ["keyword", "industry", "company", "person"] })
+    .notNull()
+    .default("keyword"),
+  // 触发方式：名次内 / 排名跃升 / 多平台共振 / 任一。
+  triggerType: text("trigger_type", { enum: ["rank", "jump", "resonance", "any"] })
+    .notNull()
+    .default("rank"),
+  jumpThreshold: integer("jump_threshold").notNull().default(10),
+  resonanceBoards: integer("resonance_boards").notNull().default(3),
+  // 夜间静默（上海时间小时，跨夜如 23→7）：静默期只记站内预警、不站外推送。
+  quietEnabled: integer("quiet_enabled").notNull().default(0),
+  quietStart: integer("quiet_start").notNull().default(23),
+  quietEnd: integer("quiet_end").notNull().default(7),
+  pushEnabled: integer("push_enabled").notNull().default(1),
 });
 
 export const alerts = sqliteTable("alerts", {
@@ -84,10 +106,58 @@ export const alerts = sqliteTable("alerts", {
   dedupeKey: text("dedupe_key").notNull().unique(),
   createdAt: integer("created_at").notNull(),
   readAt: integer("read_at"),
+  trigger: text("trigger").notNull().default("rank"),
+  detail: text("detail").notNull().default(""),
+  pushStatus: text("push_status").notNull().default(""),
 });
 
 // 个人频道等站主偏好：单行 JSON（关注的榜单 key 列表等）。
 export const userPrefs = sqliteTable("user_prefs", {
   key: text("key").primaryKey(),
   valueJson: text("value_json").notNull().default("{}"),
+});
+
+// 历史索引：每个榜单条目首次/最近上榜、最佳名次、被快照记录次数。
+// 快照只保留近 30 天（7 天内细粒度、更早每天一份），历史索引长期保留，
+// 支撑「关键词历史上出现几次、第一次什么时候上榜」的搜索。
+export const itemHistory = sqliteTable("item_history", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  boardKey: text("board_key").notNull(),
+  title: text("title").notNull(),
+  url: text("url").notNull().default(""),
+  firstSeenAt: integer("first_seen_at").notNull(),
+  lastSeenAt: integer("last_seen_at").notNull(),
+  bestRank: integer("best_rank").notNull(),
+  appearances: integer("appearances").notNull().default(1),
+});
+
+// AI 概述反馈：详情页「有用 / 没用」，同一条只留最新一次评价。
+export const summaryFeedback = sqliteTable("summary_feedback", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  boardKey: text("board_key").notNull(),
+  title: text("title").notNull(),
+  url: text("url").notNull().default(""),
+  rating: integer("rating").notNull(),
+  note: text("note").notNull().default(""),
+  createdAt: integer("created_at").notNull(),
+});
+
+// 事件人工修正：把误聚的条目移出事件（exclude_item）或改事件标题（rename）。
+export const eventCorrections = sqliteTable("event_corrections", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind", { enum: ["exclude_item", "rename"] }).notNull(),
+  eventTitle: text("event_title").notNull().default(""),
+  boardKey: text("board_key").notNull().default(""),
+  itemTitle: text("item_title").notNull().default(""),
+  newTitle: text("new_title").notNull().default(""),
+  createdAt: integer("created_at").notNull(),
+});
+
+// PWA Web Push 订阅（独立部署时浏览器注册；站外推送另支持 webhook）。
+export const pushSubscriptions = sqliteTable("push_subscriptions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  endpoint: text("endpoint").notNull().unique(),
+  p256dh: text("p256dh").notNull().default(""),
+  auth: text("auth").notNull().default(""),
+  createdAt: integer("created_at").notNull(),
 });

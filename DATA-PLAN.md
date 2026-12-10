@@ -151,3 +151,36 @@ Imagery not needed: a text hot-list aggregator; board identity is typographic (n
 - 订阅预警+个人频道：新表 subscriptions/alerts/user_prefs；「我的」页签关注榜单（卡片星标或按分类点选）、关键词订阅（可限定榜单/名次），每次刷新后扫描命中生成站内预警（同条每天一次、未读角标、全部标已读）；仅站主可改。无外部推送通道，预警为站内展示。
 - PWA：manifest.webmanifest + 图标（由现有 icon.webp 生成 192/256 PNG）+ sw.js（外壳缓存、离线打开、数据接口不缓存）+ 安装提示按钮。托管构建只允许一个 JS bundle，sw.js 不能进 dist；Muse iframe 内不注册 SW/不挂 manifest，独立部署时把 client/sw.js 与 dist 的 manifest/图标/index.html 同目录发布即可安装。
 - 迁移 0005 新增 snapshots/subscriptions/alerts/user_prefs 四表。
+
+## Amendment 2026-12-10: App 式界面改版（按用户原型图）
+- User request: `把当前界面整理一下，更符合一个app的布局` / `界面不够美观，简约、大气` / `热榜不需要展示了，直接顶部就是搜索框即可`，并给出原型图（workspace/user/media_library/image/image-5fd9f947.png）说「这类的」。
+- UI only, no data/source change: 顶部无标题、只有浅灰圆角搜索框（占位「搜索热榜、事件、关键词」）+ 右侧刷新图标；下方单行横滑文字分类（首页/AI大事/全网事件/综合社交/AI/科技/财经/…），选中黑字加粗 + 红下划线；首页先放 AI 大事大标题卡（最新每日大事，点开进 AI 大事板块），再放「精选榜单」卡（精选 9 源横滑小页签、默认前 5 条、可展开全部）；底部固定导航 首页/榜单/大事/事件/我的（我的带未读预警角标）。整体简约大气：#F7F7F7 浅灰底、白卡 20px 圆角淡阴影、黑灰文字、红色只点缀第一名/选中下划线/AI大事标签，排名改为纯数字（第一名红、其余浅灰），来源徽章改中性灰。覆盖/缓存状态行移到页脚，功能（搜索/刷新/分类/详情/事件/订阅）不变。
+
+## Amendment 2026-12-10: AI 大事每日+每周一起展示
+- User request: `AI大事这块 自动把每日和每周的都展示出来 现在只展示了每日`.
+- Root causes: 首页 AI 大事卡只取最新 daily；`listDigests` 只按时间取最近 N 条，每周大事（一周一条）会被每日大事挤出 limit=5/20 的列表；且每周定时任务周一才跑，首条每周尚未生成。
+- Fix: `listDigests` 并入最新一条 daily/weekly/health 再合并去重；首页卡上下两段同时展示最新每日（大标题）与最新每周；AI 大事板块最新每日、最新每周固定排最前、历史跟后，任一缺失显示占位说明。本次发布后用 post_submit_action 立即生成一条 weekly（`generateDigest {kind:"weekly"}`，同日去重），之后仍每周一自动生成。
+
+## Amendment 2026-12-10: AI 概述改进 1+2+3 一起做
+- User request: `AI概述这块 还有啥可以改进的地方吗` → 助手列 4 项并建议先做第 1 步或 1、2、3 一起做 → 用户 `一起做`。
+- 1 材料加深：`searchContext` 过滤低质来源（YouTube/社交平台/搜索结果页）、按相关性排序，抓得分最高 1-2 条来源正文（公开 http(s) 校验、重定向逐跳校验、只读前 300KB、取相关段落摘录，搜索+抓正文总预算约 4.5 秒不挤模型时间）；要点末尾带来源编号 [n]；来源列表显示编号/域名/发布时间/正文或摘要；材料不足详情页直接标「参考材料较少，仅 X 条来源」。
+- 2 AI 大事可点：候选条目编号给模型选，选中的解析回榜单条目存 `digests.items_json`（迁移 0006），大事卡下方「提到的榜单条目」点开跳详情页；每日/每周互相去重（近 7 天另一类讲过的话题从候选剔除并在提示词里列明）；每周标题改为一周日期范围（如 12月4日-12月10日）；`generateDigest` 加 `force`，页面按钮手动重新生成覆盖当天那条，定时任务仍同日去重。
+- 3 缓存/预热：缓存按榜单节奏分级（实时榜/快讯 6 小时、日更 24 小时、慢变/周更 72 小时）；同事件跨榜复用已有新鲜概述不重复生成；预热扩围为精选前 10 → 其他榜前 3 → 精选 11-20 → 其他榜 4-10，同事件已覆盖的跳过；详情页整理中显示已等待秒数。
+- 沙箱实测：36氪榜首概述抓到钛媒体正文、要点带 [1]、材料较少标注正确；每周大事生成标题带日期范围、8 条结构化条目可点、与每日话题去重（无 Nano Banana 重复）。
+
+## Amendment 2026-12-10: 方案差距 2-8 项补齐（1 搁置）
+- User request: `当前项目跟之前的方案还差些什么功能？` → 助手列 8 项 → 用户 `1先不做， 其余的都要做`。第 1 项（6 个未接通入口）按用户决定继续外链占位，未动。
+- 2 分享卡片：事件卡与 AI 大事卡新增「分享卡片」，浏览器 canvas 生成 1080×1350 PNG 下载保存（不生成站外链接）。
+- 3 预警升级：订阅加 entityType（关键词/行业同义词扩展/公司/人物，多别名逗号分隔）、triggerType（名次/排名跃升/多平台共振/任一）、夜间静默（上海时间，静默期只记站内）、站外推送开关；站外推送支持 webhook（Bark/Server酱/通用 JSON，公网地址校验）与 PWA Web Push（web-push 库、VAPID 密钥首次生成存 DB 不进代码、sw.js push/notificationclick 处理、设备订阅登记）；页面打开时新预警本机通知。沙箱实测：台积电公司共振订阅命中 6 榜、静默期 pushStatus 正确；王安宇人物跃升订阅命中 1 条。
+- 4 趋势历史搜索：快照改前 50 名、保留 30 天（7 天内细粒度、更早每天一份降采样）；新增 item_history 历史索引（首次/最近上榜、最佳名次、记录次数，长期保留，从已有快照回填真实数据）；searchAll 返回历史记录与汇总统计，搜索页展示。详情趋势曲线扩到近 30 天。沙箱实测搜「台积电」历史 29 次记录/8 榜/首次上榜时间正确。
+- 5 事件聚合质量：词组贪心改 TF-IDF 稀疏向量余弦相似度聚类（阈值 0.22）；综合热度 0-100（覆盖榜数 45 + 名次/热度归一化均值 35 + 最高名次 20）；人工修正入口（移出误聚条目/改事件标题，存 event_corrections 并生效）。沙箱实测榜首事件台积电营收 6 榜综合热度 76，误聚条目移出成功。
+- 6 分级刷新+队列：refreshMinutesFor 分级（综合社交 10 分钟、科技/财经/视频/体育 30 分钟、AI 资讯 60 分钟、天榜/日更 1 天、周榜 7 天、慢变 6 小时）；refreshBoards 加 mode=due 只刷到期榜（失败源 30 分钟后重试）；进程内刷新队列串行执行、轮内 14 路并发，队列状态在源健康面板可见；定时任务改每 5 分钟 mode=due。沙箱实测 due 只更新 6 张综合榜、紧接着再跑无到期不打上游。
+- 7 源健康+反馈：boards 加 disabled/failure_count/last_success_at/last_attempt_at；「我的」源健康面板（状态/失败次数/刷新间隔/下次到期/队列/反馈汇总）+ 单源下线恢复（下线不展示不刷新）；AI 概述详情页「有用/没用」反馈落库汇总。沙箱实测下线/恢复、反馈写入均通。
+- 8 架构：v3 的 Nuxt+PostgreSQL+pgvector+Redis+Docker 在 Muse web artifact 运行时内无法替换（运行时固定 React+服务端动作+SQLite），未做迁移；等价实现为进程内刷新队列、TF-IDF 向量聚类、SQLite 历史索引。独立部署迁移需另立项目评估。
+- 迁移 0007：boards/subscriptions/alerts 加列，新增 item_history/summary_feedback/event_corrections/push_subscriptions 四表。新增依赖 web-push（+ @types/web-push）。
+
+## Amendment 2026-12-10: 分享卡片全量长图 + 列表骨架屏
+- User report: `ai大事的分享卡片也不是全部的啊 我试了一下就只展示了三条，加载过程中的列表帮我做一下ui优化就是使用骨架屏`.
+- Root cause: share canvas was fixed 1080×1350, digest body sliced to 6 paragraphs / items to 5, each paragraph capped at 3 wrapped lines, and drawing stopped at y>1150 — long paragraphs filled the card after ~3 entries.
+- Fix: `ShareCardButton` now takes full sections (digest body all paragraphs + all mentioned board items under a heading; event all items), pre-measures every wrapped line, and sizes the canvas height to content (1080 wide, min 1350, long image when needed) with no slicing/truncation.
+- Skeleton screens: shared `SkeletonRows/SkeletonText/BoardCardSkeleton/BoardGridSkeleton/FeaturedBoardsSkeleton/DigestCardSkeleton` + shimmer CSS (dark mode + prefers-reduced-motion) wired into home digest card, featured boards, board grids (category/all/missing/mine), board/featured expand-all fetching, AI digest list, events, search results, mine (channels/subscriptions/alerts), source health, item summary and trend. Digest/mine empty states no longer flash while loading.

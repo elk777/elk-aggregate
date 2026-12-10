@@ -11,13 +11,13 @@
 // 自动切自建；vvhan 恢复更新后会自动切回。只存标题、排名、热度、链接。
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, gt, isNull, like, lt, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, isNull, like, lt, or, sql } from "drizzle-orm";
 import { aiContracts } from "@space/privileged";
 import * as schema from "./schema";
+import { generateVAPIDKeys, sendNotification, setVapidDetails } from "web-push";
 
 const VVHAN_BASE = "https://hot-api.vhan.eu.org/v2";
 const CACHE_TTL_MS = 5 * 60 * 1000;
-const AUTO_REFRESH_MS = 15 * 60 * 1000;
 const ANTI_SPAM_MS = 30 * 1000;
 const VVHAN_FRESH_MS = 24 * 60 * 60 * 1000;
 const UA =
@@ -173,6 +173,9 @@ const boardSchema = z.object({
   cadence: z.string(),
   hotLabel: z.string(),
   staleAfterMs: z.number(),
+  // 分级刷新间隔（分钟）与单源下线状态。
+  refreshMinutes: z.number(),
+  disabled: z.boolean(),
   totalItems: z.number(),
   items: z.array(boardItemSchema),
 });
@@ -229,6 +232,33 @@ const BOARD_META: Record<string, BoardMeta> = {
 };
 function boardMeta(key: string): BoardMeta {
   return BOARD_META[key] ?? { cadence: "资讯流", hotLabel: "", staleHours: 24 };
+}
+
+// 分级刷新间隔（分钟）：综合社交实时榜 10 分钟，科技/财经/视频/体育 30 分钟，
+// AI 资讯 60 分钟，天榜/周榜/日更源按日/周，慢变榜 6 小时。定时任务每 5 分钟
+// 只刷新到期的榜（refreshBoards mode=due），不再统一 15 分钟全量打上游。
+const REFRESH_MINUTES_OVERRIDE: Record<string, number> = {
+  ghDaily: 1440, ghWeekly: 10080, ghAi: 1440, hfPapers: 1440, arxiv: 1440,
+  ph: 1440, phAi: 1440, gtrends: 1440, labs: 360, hfModels: 360,
+  modelscope: 360, douban: 360, taptap: 360, steam: 360, pwc: 60,
+  xTrends: 60, maoyan: 15, bili: 15, hn: 15, hnAi: 15, tieba: 30,
+  doubanGroup: 60,
+};
+function refreshMinutesFor(key: string): number {
+  const override = REFRESH_MINUTES_OVERRIDE[key];
+  if (override) return override;
+  const category = PLAN_CATALOG.find((entry) => entry.key === key)?.category;
+  switch (category) {
+    case "综合社交": return 10;
+    case "科技":
+    case "财经":
+    case "视频娱乐":
+    case "体育游戏": return 30;
+    case "AI":
+    case "生活消费":
+    case "国际": return 60;
+    default: return 60;
+  }
 }
 
 interface UpstreamItem {
@@ -1892,6 +1922,9 @@ async function upsertBoard(
     // 精选 9 源在前，其余按方案目录顺序，方案外的 vvhan 榜排最后。
     sort: pinnedIdx >= 0 ? pinnedIdx : planIdx >= 0 ? 100 + planIdx : 300 + fallbackSort,
     source: board.source,
+    failureCount: 0,
+    lastSuccessAt: fetchedAt,
+    lastAttemptAt: fetchedAt,
   };
   await db
     .insert(schema.boards)
@@ -1916,9 +1949,11 @@ function hotValue(hot: string): number {
 }
 
 const SNAPSHOT_MIN_GAP_MS = 12 * 60 * 1000;
-const SNAPSHOT_KEEP_MS = 8 * 24 * 60 * 60 * 1000;
+const SNAPSHOT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+const SNAPSHOT_FINE_MS = 7 * 24 * 60 * 60 * 1000;
 
-// 趋势快照：每张榜至少间隔约 12 分钟存一份前 20 名，保留近 8 天。
+// 趋势快照：每张榜至少间隔约 12 分钟存一份前 50 名；近 7 天细粒度、
+// 7-30 天每天保留一份、30 天外删除。长期历史另存 item_history 索引。
 async function recordSnapshot(
   ctx: Ctx,
   boardKey: string,
@@ -1943,7 +1978,7 @@ async function recordSnapshot(
     boardKey,
     capturedAt,
     itemsJson: JSON.stringify(
-      items.slice(0, 20).map((item) => ({
+      items.slice(0, 50).map((item) => ({
         rank: item.rank,
         title: item.title,
         hot: item.hot,
@@ -1960,6 +1995,98 @@ async function recordSnapshot(
         lt(schema.snapshots.capturedAt, capturedAt - SNAPSHOT_KEEP_MS),
       ),
     );
+  // 历史索引：首次/最近上榜、最佳名次、记录次数（长期保留，供历史搜索）。
+  for (const item of items.slice(0, 50)) {
+    await db
+      .insert(schema.itemHistory)
+      .values({
+        boardKey,
+        title: item.title,
+        url: item.url,
+        firstSeenAt: capturedAt,
+        lastSeenAt: capturedAt,
+        bestRank: item.rank,
+        appearances: 1,
+      })
+      .onConflictDoUpdate({
+        target: [schema.itemHistory.boardKey, schema.itemHistory.title],
+        set: {
+          url: item.url,
+          lastSeenAt: capturedAt,
+          bestRank: sql`min(${schema.itemHistory.bestRank}, ${item.rank})`,
+          appearances: sql`${schema.itemHistory.appearances} + 1`,
+        },
+      });
+  }
+  // 7 天前的快照降采样为每天一份，避免长期积累撑大数据库。
+  const oldRows = await db
+    .select({ id: schema.snapshots.id, capturedAt: schema.snapshots.capturedAt })
+    .from(schema.snapshots)
+    .where(
+      and(
+        eq(schema.snapshots.boardKey, boardKey),
+        lt(schema.snapshots.capturedAt, capturedAt - SNAPSHOT_FINE_MS),
+      ),
+    )
+    .orderBy(asc(schema.snapshots.capturedAt));
+  const seenDays = new Set<string>();
+  for (const row of oldRows) {
+    const day = shanghaiDayKey(row.capturedAt);
+    if (seenDays.has(day)) {
+      await db.delete(schema.snapshots).where(eq(schema.snapshots.id, row.id));
+    } else {
+      seenDays.add(day);
+    }
+  }
+}
+
+// 历史索引首次启用时，从已有快照回填（只回填真实记录过的数据）。
+let historyBackfillDone = false;
+async function ensureHistoryBackfill(ctx: Ctx) {
+  if (historyBackfillDone) return;
+  historyBackfillDone = true;
+  const db = ctx.db<typeof schema>();
+  const existing = await db
+    .select({ id: schema.itemHistory.id })
+    .from(schema.itemHistory)
+    .limit(1);
+  if (existing[0]) return;
+  const rows = await db
+    .select()
+    .from(schema.snapshots)
+    .orderBy(asc(schema.snapshots.capturedAt));
+  const agg = new Map<string, {
+    boardKey: string; title: string; url: string;
+    firstSeenAt: number; lastSeenAt: number; bestRank: number; appearances: number;
+  }>();
+  for (const row of rows) {
+    try {
+      const items = JSON.parse(row.itemsJson) as { rank: number; title: string; url?: string }[];
+      for (const item of items) {
+        const key = `${row.boardKey}\u0000${item.title}`;
+        const cur = agg.get(key);
+        if (cur) {
+          cur.lastSeenAt = row.capturedAt;
+          cur.bestRank = Math.min(cur.bestRank, item.rank);
+          cur.appearances++;
+          if (item.url) cur.url = item.url;
+        } else {
+          agg.set(key, {
+            boardKey: row.boardKey, title: item.title, url: item.url ?? "",
+            firstSeenAt: row.capturedAt, lastSeenAt: row.capturedAt,
+            bestRank: item.rank, appearances: 1,
+          });
+        }
+      }
+    } catch { /* 跳过坏快照 */ }
+  }
+  const values = [...agg.values()];
+  for (let i = 0; i < values.length; i += 200) {
+    const chunk = values.slice(i, i + 200);
+    if (chunk.length > 0) {
+      await db.insert(schema.itemHistory).values(chunk).onConflictDoNothing();
+    }
+  }
 }
 
 async function upsertVvhanBoard(
@@ -2014,22 +2141,75 @@ interface RefreshResult {
   alertCount: number;
 }
 
-// 全量刷新锁：手动刷新、打开页面自动刷新、定时任务撞在一起时只跑一轮，
-// 其余等同一轮结果，不重复打上游。
-let refreshInFlight: Promise<RefreshResult> | null = null;
-function refreshAll(ctx: Ctx): Promise<RefreshResult> {
-  if (!refreshInFlight) {
-    refreshInFlight = refreshAllInner(ctx).finally(() => {
-      refreshInFlight = null;
+// 刷新队列（进程内 worker）：手动刷新、打开页面自动刷新、定时任务都进
+// 同一条队列串行执行，每轮内部 14 路并发抓各源；mode=due 只刷新到期的
+// 榜（分级间隔见 refreshMinutesFor），mode=all 全量。队列状态在源健康
+// 面板可见。注：Muse 运行时内无法拆独立 worker 进程/Redis 队列，
+// 这是等价的进程内队列实现。
+type RefreshMode = "all" | "due";
+let refreshQueue: Promise<unknown> = Promise.resolve();
+let refreshQueueDepth = 0;
+let lastRefreshRun: {
+  at: number; mode: RefreshMode; count: number; failedNames: string[];
+} | null = null;
+function refreshAll(ctx: Ctx, mode: RefreshMode = "all"): Promise<RefreshResult> {
+  refreshQueueDepth++;
+  const run = refreshQueue.then(() => refreshAllInner(ctx, mode));
+  refreshQueue = run
+    .catch(() => undefined)
+    .finally(() => {
+      refreshQueueDepth--;
     });
-  }
-  return refreshInFlight;
+  return run;
 }
 
-async function refreshAllInner(ctx: Ctx): Promise<RefreshResult> {
+// 到期榜单：按各源分级间隔判断；刷新失败的源 30 分钟后才重试，
+// 避免打开页面时反复打挂掉的上游；已下线的源不刷新。
+async function dueBoardKeys(ctx: Ctx, now: number): Promise<Set<string>> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.boards);
+  const byKey = new Map(rows.map((r) => [r.key, r]));
+  const due = new Set<string>();
+  const seen = new Set<string>();
+  for (const entry of PLAN_CATALOG) {
+    if (entry.externalUrl || seen.has(entry.key)) continue;
+    seen.add(entry.key);
+    const row = byKey.get(entry.key);
+    if (row?.disabled === 1) continue;
+    if (!row) {
+      due.add(entry.key);
+      continue;
+    }
+    let nextDue = row.fetchedAt + refreshMinutesFor(entry.key) * 60 * 1000;
+    if (row.status === "error" && row.lastAttemptAt && row.lastAttemptAt > row.fetchedAt) {
+      nextDue = Math.max(nextDue, row.lastAttemptAt + 30 * 60 * 1000);
+    }
+    if (now >= nextDue) due.add(entry.key);
+  }
+  return due;
+}
+
+async function disabledBoardKeys(ctx: Ctx): Promise<Set<string>> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select({ key: schema.boards.key })
+    .from(schema.boards)
+    .where(eq(schema.boards.disabled, 1));
+  return new Set(rows.map((r) => r.key));
+}
+
+async function refreshAllInner(ctx: Ctx, mode: RefreshMode): Promise<RefreshResult> {
   const db = ctx.db<typeof schema>();
   const startedAt = Date.now();
   const fetchedAt = startedAt;
+  const disabledKeys = await disabledBoardKeys(ctx);
+  const dueKeys = mode === "due" ? await dueBoardKeys(ctx, startedAt) : null;
+  if (dueKeys && dueKeys.size === 0) {
+    lastRefreshRun = { at: startedAt, mode, count: 0, failedNames: [] };
+    return { count: 0, vvhanCount: 0, selfNames: [], failedNames: [], alertCount: 0 };
+  }
+  const inScope = (key: string) =>
+    !disabledKeys.has(key) && (!dueKeys || dueKeys.has(key));
   const freshVvhanKeys = new Set<string>();
   const staleVvhanKeys: string[] = [];
   // 抖音等直连优先的源：vvhan 新鲜数据先扣住，直连成功就不用、失败才回退。
@@ -2037,7 +2217,10 @@ async function refreshAllInner(ctx: Ctx): Promise<RefreshResult> {
   let vvhanCount = 0;
   let vvhanFailed = false;
 
+  const needVvhan =
+    !dueKeys || ["douyinHot", "itNews", "toutiao"].some((k) => dueKeys.has(k));
   try {
+    if (!needVvhan) throw new Error("skip-vvhan");
     // vvhan 全量接口给 7 秒上限：它慢的时候不能吃掉自建源的时间预算。
     const payload = (await fetchJson(`${VVHAN_BASE}?type=all`, {
       timeoutMs: 7000,
@@ -2050,7 +2233,7 @@ async function refreshAllInner(ctx: Ctx): Promise<RefreshResult> {
       const board = boards[i];
       if (!board) continue;
       const key = vvhanBoardKey(board);
-      if (!key) continue;
+      if (!key || !inScope(key)) continue;
       const items = parseVvhanItems(board.data);
       if (items.length === 0) continue;
       if (vvhanBoardFresh(board)) {
@@ -2067,7 +2250,7 @@ async function refreshAllInner(ctx: Ctx): Promise<RefreshResult> {
     }
   } catch {
     // vvhan 整体不可用时仍走自建路，精选源照常更新，其余保留缓存。
-    vvhanFailed = true;
+    vvhanFailed = needVvhan;
   }
 
   // 慢源和精选源先跑：它们耗时最长，排在队尾只会把整轮拖到超时。
@@ -2079,6 +2262,7 @@ async function refreshAllInner(ctx: Ctx): Promise<RefreshResult> {
     return pinned >= 0 ? 10 + pinned : 100;
   };
   const selfTargets = Object.keys(SELF_SOURCES)
+    .filter((key) => inScope(key))
     .filter((key) => !freshVvhanKeys.has(key) || PREFER_SELF.has(key))
     .sort((a, b) => priority(a) - priority(b));
   // 各源是不同主机、延迟为主：14 路并发比 10 路更快收尾；单请求
@@ -2140,12 +2324,17 @@ async function refreshAllInner(ctx: Ctx): Promise<RefreshResult> {
       );
       await db
         .update(schema.boards)
-        .set({ status: "error", lastError: message.slice(0, 300) })
+        .set({
+          status: "error",
+          lastError: message.slice(0, 300),
+          failureCount: sql`${schema.boards.failureCount} + 1`,
+          lastAttemptAt: Date.now(),
+        })
         .where(eq(schema.boards.key, key));
     }
   }
 
-  for (const key of staleVvhanKeys) {
+  for (const key of mode === "all" ? staleVvhanKeys : []) {
     // 精选源直连失败时保留旧缓存并标停更，不让卡片消失。
     if (selfDoneKeys.has(key) || freshVvhanKeys.has(key)) continue;
     if (PINNED_ORDER.includes(key)) continue;
@@ -2160,7 +2349,10 @@ async function refreshAllInner(ctx: Ctx): Promise<RefreshResult> {
 
   if (vvhanFailed) failedNames.push("vvhan通道");
   const count = vvhanCount + selfNames.length;
-  if (count === 0) throw new Error("vvhan 与自建直连都没有返回数据");
+  lastRefreshRun = { at: Date.now(), mode, count, failedNames };
+  if (count === 0 && mode === "all") {
+    throw new Error("vvhan 与自建直连都没有返回数据");
+  }
   // 订阅预警：刷新后扫描新榜单，命中关键词生成站内预警。
   const alertCount = await evaluateSubscriptions(ctx).catch(() => 0);
   ctx.invalidateQueries();
@@ -2198,8 +2390,148 @@ function shanghaiDayKey(ts: number): string {
   return new Date(ts + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
-// 刷新后扫描订阅：关键词命中标题且名次在上限内就生成预警，
-// 同一订阅+榜单+标题每天只报一次。返回本轮新预警数。
+// ---------- 预警推送（站外 webhook + PWA Web Push） ----------
+
+async function getPref(ctx: Ctx, key: string): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.userPrefs)
+    .where(eq(schema.userPrefs.key, key));
+  return rows[0]?.valueJson ?? "";
+}
+async function setPref(ctx: Ctx, key: string, value: string) {
+  const db = ctx.db<typeof schema>();
+  const values = { key, valueJson: value };
+  await db
+    .insert(schema.userPrefs)
+    .values(values)
+    .onConflictDoUpdate({ target: schema.userPrefs.key, set: values });
+}
+
+// 行业订阅的同义词扩展：订「人工智能」时大模型/AI/智能体相关标题也命中。
+// 关键词里用逗号/顿号分隔多个词时，任一命中即可（公司/人物多别名同理）。
+const INDUSTRY_TERMS: Record<string, string[]> = {
+  "人工智能": ["人工智能", "AI", "大模型", "智能体", "生成式"],
+  "新能源": ["新能源", "电动车", "锂电", "光伏", "储能", "充电桩"],
+  "半导体": ["半导体", "芯片", "光刻", "晶圆"],
+  "房地产": ["房地产", "楼市", "房价", "地产"],
+  "金融": ["金融", "银行", "股市", "A股", "基金", "保险"],
+  "游戏": ["游戏", "手游", "电竞"],
+  "汽车": ["汽车", "车企", "新车", "智驾"],
+  "医药": ["医药", "药品", "疫苗", "医疗"],
+  "电商": ["电商", "直播带货", "网购"],
+  "航天": ["航天", "火箭", "卫星", "空间站"],
+  "机器人": ["机器人", "人形机器人", "具身智能"],
+};
+function subscriptionTerms(sub: { keyword: string; entityType: string }): string[] {
+  const parts = sub.keyword.split(/[,，、|/]/).map((t) => t.trim()).filter(Boolean);
+  const terms = new Set<string>();
+  for (const part of parts.length > 0 ? parts : [sub.keyword]) {
+    terms.add(part);
+    if (sub.entityType === "industry") {
+      for (const t of INDUSTRY_TERMS[part] ?? []) terms.add(t);
+    }
+  }
+  return [...terms];
+}
+
+function inQuietHours(sub: { quietEnabled: number; quietStart: number; quietEnd: number }, now: number): boolean {
+  if (sub.quietEnabled !== 1) return false;
+  const hour = new Date(now + 8 * 60 * 60 * 1000).getUTCHours();
+  const { quietStart: start, quietEnd: end } = sub;
+  if (start === end) return false;
+  return start < end ? hour >= start && hour < end : hour >= start || hour < end;
+}
+
+interface AlertPushPayload {
+  title: string;
+  body: string;
+  url: string;
+}
+
+// 站外推送：webhook（通用 JSON，兼容 Bark；Server酱走表单）+ PWA Web Push。
+// 返回推送结果说明，写回预警的 push_status，失败不影响站内预警。
+async function pushAlertOutside(
+  ctx: Ctx,
+  payload: AlertPushPayload,
+): Promise<string> {
+  const results: string[] = [];
+  const webhook = (await getPref(ctx, "alertWebhookUrl")).trim();
+  if (webhook) {
+    try {
+      const isServerChan = webhook.includes("sctapi.ftqq.com");
+      const res = await fetch(webhook, {
+        method: "POST",
+        headers: {
+          "Content-Type": isServerChan
+            ? "application/x-www-form-urlencoded"
+            : "application/json",
+          "User-Agent": UA,
+        },
+        body: isServerChan
+          ? new URLSearchParams({ title: payload.title, desp: `${payload.body}
+${payload.url}` }).toString()
+          : JSON.stringify({ title: payload.title, body: payload.body, url: payload.url }),
+        signal: AbortSignal.timeout(5000),
+        redirect: "manual",
+      });
+      results.push(res.ok ? "webhook 已推送" : `webhook 推送失败（HTTP ${res.status}）`);
+    } catch {
+      results.push("webhook 推送失败（网络错误）");
+    }
+  }
+  const db = ctx.db<typeof schema>();
+  const subs = await db.select().from(schema.pushSubscriptions);
+  if (subs.length > 0) {
+    try {
+      const vapid = await ensureVapidKeys(ctx);
+      setVapidDetails("mailto:hotlist@example.com", vapid.publicKey, vapid.privateKey);
+      let sent = 0;
+      for (const sub of subs) {
+        try {
+          await sendNotification(
+            { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
+            JSON.stringify(payload),
+            { TTL: 3600 },
+          );
+          sent++;
+        } catch (e) {
+          const status = (e as { statusCode?: number }).statusCode;
+          if (status === 404 || status === 410) {
+            await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.id, sub.id));
+          }
+        }
+      }
+      results.push(sent > 0 ? `PWA 推送 ${sent} 台设备` : "PWA 推送未送达");
+    } catch {
+      results.push("PWA 推送失败");
+    }
+  }
+  return results.join("；");
+}
+
+// VAPID 密钥首次使用时生成并存数据库（不进代码/仓库），公钥给浏览器订阅用。
+async function ensureVapidKeys(ctx: Ctx): Promise<{ publicKey: string; privateKey: string }> {
+  const raw = await getPref(ctx, "pushVapidKeys");
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as { publicKey: string; privateKey: string };
+      if (parsed.publicKey && parsed.privateKey) return parsed;
+    } catch { /* 重新生成 */ }
+  }
+  const keys = generateVAPIDKeys();
+  await setPref(ctx, "pushVapidKeys", JSON.stringify(keys));
+  return keys;
+}
+
+// 刷新后扫描订阅生成预警。触发方式：
+// - rank：标题命中且名次在上限内（原有行为）
+// - jump：标题命中且较上一轮跃升 >= jumpThreshold 名
+// - resonance：同一订阅在 >= resonanceBoards 个榜单同时命中（多平台共振）
+// - any：以上任一
+// 同一订阅+榜单+标题+触发方式每天只报一次。夜间静默期内只记站内预警，
+// 不站外推送；pushEnabled 关闭的订阅同样只记站内。
 async function evaluateSubscriptions(ctx: Ctx): Promise<number> {
   const db = ctx.db<typeof schema>();
   const subs = await db
@@ -2212,28 +2544,103 @@ async function evaluateSubscriptions(ctx: Ctx): Promise<number> {
   const day = shanghaiDayKey(now);
   let created = 0;
   for (const sub of subs) {
-    const keyword = sub.keyword.toLowerCase();
+    const terms = subscriptionTerms(sub).map((t) => t.toLowerCase());
+    interface Hit { board: BoardOut; item: BoardOut["items"][number]; trigger: string; detail: string }
+    const hits: Hit[] = [];
+    const matchedBoards = new Set<string>();
+    const rankHits: Hit[] = [];
     for (const board of boards) {
       if (sub.boardKey && board.key !== sub.boardKey) continue;
       for (const item of board.items) {
-        if (item.rank > sub.maxRank) continue;
-        if (!item.title.toLowerCase().includes(keyword)) continue;
-        const inserted = await db
-          .insert(schema.alerts)
-          .values({
-            subscriptionId: sub.id,
-            keyword: sub.keyword,
-            boardKey: board.key,
-            boardName: `${board.name}${board.subtitle ? ` · ${board.subtitle}` : ""}`,
-            title: item.title,
-            rank: item.rank,
-            url: item.url,
-            dedupeKey: `${sub.id}:${board.key}:${item.title}:${day}`,
-            createdAt: now,
-          })
-          .onConflictDoNothing({ target: schema.alerts.dedupeKey })
-          .returning({ id: schema.alerts.id });
-        if (inserted[0]) created++;
+        if (!terms.some((t) => item.title.toLowerCase().includes(t))) continue;
+        matchedBoards.add(board.key);
+        if (item.rank <= sub.maxRank) {
+          rankHits.push({ board, item, trigger: "rank", detail: `进入前 ${sub.maxRank} 名` });
+        }
+        if (
+          (sub.triggerType === "jump" || sub.triggerType === "any") &&
+          item.prevRank !== null &&
+          item.prevRank - item.rank >= sub.jumpThreshold
+        ) {
+          hits.push({
+            board, item, trigger: "jump",
+            detail: `排名跃升 ${item.prevRank - item.rank} 名（第 ${item.prevRank} → 第 ${item.rank}）`,
+          });
+        }
+      }
+    }
+    if (sub.triggerType === "rank" || sub.triggerType === "any") hits.push(...rankHits);
+    if (
+      (sub.triggerType === "resonance" || sub.triggerType === "any") &&
+      matchedBoards.size >= sub.resonanceBoards
+    ) {
+      // 共振每个榜只报最佳一条，避免同一榜多条刷屏。
+      const bestPerBoard = new Map<string, Hit>();
+      for (const hit of rankHits) {
+        const cur = bestPerBoard.get(hit.board.key);
+        if (!cur || hit.item.rank < cur.item.rank) bestPerBoard.set(hit.board.key, hit);
+      }
+      for (const hit of bestPerBoard.values()) {
+        hits.push({
+          ...hit, trigger: "resonance",
+          detail: `${matchedBoards.size} 个榜单同时上榜（多平台共振）`,
+        });
+      }
+      if (rankHits.length === 0) {
+        // 共振但名次都不靠前：每个命中榜取最佳一条报共振。
+        for (const board of boards) {
+          if (sub.boardKey && board.key !== sub.boardKey) continue;
+          const item = board.items.find((i) =>
+            terms.some((t) => i.title.toLowerCase().includes(t)),
+          );
+          if (item) {
+            hits.push({
+              board, item, trigger: "resonance",
+              detail: `${matchedBoards.size} 个榜单同时上榜（多平台共振）`,
+            });
+          }
+        }
+      }
+    }
+    const quiet = inQuietHours(sub, now);
+    for (const hit of hits) {
+      const inserted = await db
+        .insert(schema.alerts)
+        .values({
+          subscriptionId: sub.id,
+          keyword: sub.keyword,
+          boardKey: hit.board.key,
+          boardName: `${hit.board.name}${hit.board.subtitle ? ` · ${hit.board.subtitle}` : ""}`,
+          title: hit.item.title,
+          rank: hit.item.rank,
+          url: hit.item.url,
+          dedupeKey: `${sub.id}:${hit.board.key}:${hit.item.title}:${hit.trigger}:${day}`,
+          createdAt: now,
+          trigger: hit.trigger,
+          detail: hit.detail,
+          pushStatus: quiet
+            ? "夜间静默，未站外推送"
+            : sub.pushEnabled !== 1
+              ? "已关闭站外推送"
+              : "",
+        })
+        .onConflictDoNothing({ target: schema.alerts.dedupeKey })
+        .returning({ id: schema.alerts.id });
+      const alertId = inserted[0]?.id;
+      if (!alertId) continue;
+      created++;
+      if (!quiet && sub.pushEnabled === 1) {
+        const status = await pushAlertOutside(ctx, {
+          title: `「${sub.keyword}」上榜预警`,
+          body: `${hit.board.name}第 ${hit.item.rank} 名：${hit.item.title}（${hit.detail}）`,
+          url: hit.item.url,
+        }).catch(() => "站外推送失败");
+        if (status) {
+          await db
+            .update(schema.alerts)
+            .set({ pushStatus: status })
+            .where(eq(schema.alerts.id, alertId));
+        }
       }
     }
   }
@@ -2243,12 +2650,17 @@ async function evaluateSubscriptions(ctx: Ctx): Promise<number> {
   return created;
 }
 
-async function loadBoards(ctx: Ctx, itemLimit = 0): Promise<BoardOut[]> {
+async function loadBoards(
+  ctx: Ctx,
+  itemLimit = 0,
+  includeDisabled = false,
+): Promise<BoardOut[]> {
   const db = ctx.db<typeof schema>();
-  const rows = await db
+  const allRows = await db
     .select()
     .from(schema.boards)
     .orderBy(asc(schema.boards.sort), asc(schema.boards.name));
+  const rows = includeDisabled ? allRows : allRows.filter((r) => r.disabled !== 1);
   return rows.map((row) => {
     let items: Item[] = [];
     try {
@@ -2270,6 +2682,8 @@ async function loadBoards(ctx: Ctx, itemLimit = 0): Promise<BoardOut[]> {
       cadence: meta.cadence,
       hotLabel: meta.hotLabel,
       staleAfterMs: meta.staleHours * 60 * 60 * 1000,
+      refreshMinutes: refreshMinutesFor(row.key),
+      disabled: row.disabled === 1,
       totalItems: items.length,
       items: (itemLimit > 0 ? items.slice(0, itemLimit) : items).map((item) => ({
         ...item,
@@ -2292,6 +2706,7 @@ const planEntrySchema = z.object({
   reason: z.string().nullable(),
   // live=已有数据，pending=有通道但暂无数据，external=无可靠路由只做外链
   status: z.enum(["live", "pending", "external"]),
+  disabled: z.boolean(),
 });
 
 const boardsResponse = z.object({
@@ -2312,7 +2727,10 @@ const boardsResponse = z.object({
 });
 
 function planWithStatus(boards: BoardOut[]) {
-  const liveKeys = new Set(boards.filter((b) => b.items.length > 0).map((b) => b.key));
+  const liveKeys = new Set(
+    boards.filter((b) => b.items.length > 0 && !b.disabled).map((b) => b.key),
+  );
+  const disabledKeys = new Set(boards.filter((b) => b.disabled).map((b) => b.key));
   const plan = PLAN_CATALOG.map((p) => ({
     key: p.key,
     name: p.name,
@@ -2325,6 +2743,7 @@ function planWithStatus(boards: BoardOut[]) {
       : liveKeys.has(p.key)
         ? "live"
         : "pending") as "live" | "pending" | "external",
+    disabled: disabledKeys.has(p.key),
   }));
   return {
     plan,
@@ -2345,7 +2764,22 @@ function planWithStatus(boards: BoardOut[]) {
 // 生成前先搜参考材料打底，提示词要求
 // 只依据标题和材料写、材料不足就明说，不编造；结果缓存 24 小时。
 
-const SUMMARY_CACHE_MS = 24 * 60 * 60 * 1000;
+// 缓存时长按榜单节奏分级：实时榜/快讯流突发多，6 小时就过期重整；
+// 日更榜 24 小时；周更/慢变/不定期榜内容变化慢，72 小时。
+function summaryCacheMs(board: BoardOut): number {
+  if (/实时|快讯/.test(board.cadence)) return 6 * 60 * 60 * 1000;
+  if (/每周|慢变|不定期|工作日/.test(board.cadence)) return 72 * 60 * 60 * 1000;
+  return 24 * 60 * 60 * 1000;
+}
+
+const summarySourceSchema = z.object({
+  title: z.string(),
+  url: z.string(),
+  domain: z.string().default(""),
+  publishedAt: z.string().default(""),
+  // 是否抓到了这条来源的正文（不只是搜索摘要）。
+  hasBody: z.boolean().default(false),
+});
 
 const summarySchema = z.object({
   overview: z.string(),
@@ -2353,7 +2787,9 @@ const summarySchema = z.object({
   whyHot: z.string(),
   views: z.string(),
   points: z.array(z.string()),
-  sources: z.array(z.object({ title: z.string(), url: z.string() })),
+  sources: z.array(summarySourceSchema),
+  // 参考材料较少时的如实标注（如「参考材料较少，仅 1 条来源」），材料够时为空。
+  materialNote: z.string(),
   model: z.string(),
   generatedAt: z.number(),
 });
@@ -2383,6 +2819,15 @@ function stripModelMention(body: string): string {
   return body.replace(/由\s*[A-Za-z0-9][A-Za-z0-9._-]*\s*整理/g, "整理");
 }
 
+function materialNoteOf(sources: SummaryOut["sources"]): string {
+  const withBody = sources.filter((s) => s.hasBody).length;
+  if (sources.length === 0) return "参考材料较少：没有搜到可靠来源，仅凭标题整理，细节请点原站核实。";
+  if (sources.length < 3 || withBody === 0) {
+    return `参考材料较少，仅 ${sources.length} 条来源${withBody > 0 ? `（${withBody} 条抓到正文）` : "（只有搜索摘要）"}，细节请点原站核实。`;
+  }
+  return "";
+}
+
 async function loadCachedSummary(
   ctx: Ctx,
   cacheKey: string,
@@ -2395,16 +2840,14 @@ async function loadCachedSummary(
   const row = rows[0];
   if (!row) return null;
   let points: string[] = [];
-  let sources: { title: string; url: string }[] = [];
+  let sources: SummaryOut["sources"] = [];
   try {
     points = z.array(z.string()).parse(JSON.parse(row.pointsJson));
   } catch {
     points = [];
   }
   try {
-    sources = z
-      .array(z.object({ title: z.string(), url: z.string() }))
-      .parse(JSON.parse(row.sourcesJson));
+    sources = z.array(summarySourceSchema).parse(JSON.parse(row.sourcesJson));
   } catch {
     sources = [];
   }
@@ -2415,6 +2858,7 @@ async function loadCachedSummary(
     views: row.views,
     points,
     sources,
+    materialNote: materialNoteOf(sources),
     model: row.model,
     generatedAt: row.createdAt,
   };
@@ -2422,21 +2866,149 @@ async function loadCachedSummary(
 
 interface SearchContext {
   material: string;
-  sources: { title: string; url: string }[];
+  sources: SummaryOut["sources"];
+}
+
+// 低质来源过滤：视频/社交平台页和聚合站摘要对写概述帮助小，还常配错
+// （如 B站视频配 YouTube 链接、豆瓣电影配第三方影视站），直接不用。
+const LOW_QUALITY_HOSTS = [
+  "youtube.com", "youtu.be", "pinterest.com", "facebook.com",
+  "instagram.com", "tiktok.com", "twitter.com", "x.com",
+];
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
+function isLowQualitySource(url: string): boolean {
+  const host = hostOf(url);
+  if (!host) return true;
+  if (LOW_QUALITY_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))) return true;
+  // 搜索结果页/聚合列表页不是正文来源。
+  try {
+    const u = new URL(url);
+    if (/\/(search|s)\b/.test(u.pathname) && u.search) return true;
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+// 只抓公开 http(s) 页面：挡住本机/内网地址，重定向逐跳校验。
+function isPublicHttpUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    if (u.username || u.password) return false;
+    const host = u.hostname.toLowerCase();
+    if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) return false;
+    if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host)) return false;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return false;
+    if (host === "::1" || host.startsWith("[")) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 抓来源正文：只读前 300KB，剥掉脚本/导航等，取与标题相关的段落拼成摘录。
+async function fetchSourceBody(url: string, tokens: Set<string>, timeoutMs: number): Promise<string> {
+  let current = url;
+  for (let hop = 0; hop < 3; hop++) {
+    if (!isPublicHttpUrl(current)) return "";
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), Math.max(500, timeoutMs));
+    try {
+      const res = await fetch(current, {
+        signal: ctrl.signal,
+        redirect: "manual",
+        headers: { "user-agent": UA, accept: "text/html,application/xhtml+xml,text/plain" },
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get("location");
+        await res.body?.cancel().catch(() => undefined);
+        if (!loc) return "";
+        current = new URL(loc, current).toString();
+        continue;
+      }
+      if (!res.ok || !res.body) {
+        await res.body?.cancel().catch(() => undefined);
+        return "";
+      }
+      const type = res.headers.get("content-type") ?? "";
+      if (type && !/text\/html|text\/plain|application\/xhtml/.test(type)) {
+        await res.body.cancel().catch(() => undefined);
+        return "";
+      }
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        total += value.length;
+        if (total >= 300_000) {
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+      }
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.length;
+      }
+      const html = new TextDecoder().decode(merged)
+        .replace(/<(script|style|noscript|svg|header|footer|nav|aside|form|iframe)[\s\S]*?<\/\1>/gi, " ")
+        .replace(/<\/(p|div|li|h[1-6]|article|section|br)>/gi, "\n");
+      const paragraphs = html
+        .split(/\n+/)
+        .map((part) => stripTags(part))
+        .filter((part) => part.length >= 30);
+      const scored = paragraphs
+        .map((part, i) => {
+          const hay = part.toLowerCase();
+          let score = 0;
+          for (const t of tokens) if (hay.includes(t)) score++;
+          return { part, i, score };
+        })
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score || a.i - b.i)
+        .slice(0, 4)
+        .sort((a, b) => a.i - b.i)
+        .map((x) => x.part);
+      const excerpt = (scored.length > 0 ? scored.join(" ") : paragraphs.slice(0, 3).join(" "))
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 1000);
+      return excerpt.length >= 60 ? excerpt : "";
+    } catch {
+      return "";
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return "";
 }
 
 async function searchContext(ctx: Ctx, title: string): Promise<SearchContext> {
+  const startedAt = Date.now();
+  // 整个生成请求有 30 秒上限、模型最多占 25 秒：搜索+抓正文总共最多
+  // 约 4.5 秒，超时就退回摘要/标题，给模型留足时间。
+  const materialDeadline = startedAt + 4500;
   try {
-    // 整个生成请求有 30 秒上限，搜索最多等 3.5 秒，超时就只凭标题生成，
-    // 给后面的模型调用留足时间。
     const res = await Promise.race([
       ctx.tool.web_search(title, { language_code: "zh", timeout_secs: 8 }),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
     ]);
     if (!res) return { material: "", sources: [] };
     // 相关性过滤：搜索结果里常混入无关页面。分词按语言分开：英文/数字
-    // 按单词（>=3 字母），中文按二字词组——旧版把英文标题也切二字组，
-    // 短标题和英文标题很容易被误筛。阈值随词数放宽。
+    // 按单词（>=3 字母），中文按二字词组。阈值随词数放宽，并按相关性排序。
     const tokens = new Set<string>();
     for (const w of title.toLowerCase().match(/[a-z0-9]{3,}/g) ?? []) tokens.add(w);
     for (const run of title.match(/[\u4e00-\u9fff]+/g) ?? []) {
@@ -2451,32 +3023,50 @@ async function searchContext(ctx: Ctx, title: string): Promise<SearchContext> {
       for (const t of tokens) if (hay.includes(t)) score++;
       return score;
     };
-    const results = (res.content.results ?? [])
-      .filter((r) => {
-        const haystack = `${r.title ?? ""} ${r.snippet ?? ""}`;
-        if (compactTitle.length >= 4 &&
-            haystack.replace(/[^\p{L}\p{N}]/gu, "").toLowerCase().includes(compactTitle)) {
-          return true;
-        }
-        return scoreOf(haystack) >= minScore;
-      })
-      .slice(0, 4);
-    const lines: string[] = [];
-    const sources: { title: string; url: string }[] = [];
     const seenUrls = new Set<string>();
-    for (const r of results) {
+    const results = (res.content.results ?? [])
+      .filter((r) => r.url && !isLowQualitySource(r.url) && !seenUrls.has(r.url) && seenUrls.add(r.url))
+      .map((r) => {
+        const haystack = `${r.title ?? ""} ${r.snippet ?? ""}`;
+        const exact =
+          compactTitle.length >= 4 &&
+          haystack.replace(/[^\p{L}\p{N}]/gu, "").toLowerCase().includes(compactTitle);
+        return { r, score: scoreOf(haystack) + (exact ? 100 : 0), titleScore: scoreOf(r.title ?? "") };
+      })
+      .filter(
+        (x) =>
+          x.score >= minScore &&
+          (x.titleScore >= 1 || x.score >= 100 || x.score >= minScore + 3),
+      )
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 4);
+    // 得分最高的 1-2 条抓正文，其余用搜索摘要。
+    const bodies = await Promise.all(
+      results.slice(0, 2).map((x) =>
+        fetchSourceBody(x.r.url ?? "", tokens, materialDeadline - Date.now()),
+      ),
+    );
+    const lines: string[] = [];
+    const sources: SummaryOut["sources"] = [];
+    results.forEach(({ r }, i) => {
+      const body = bodies[i] ?? "";
       const snippet = (r.snippet ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
-      if (!r.title && !snippet) continue;
-      const meta = [r.source, r.published_at].filter(Boolean).join("，");
+      const text = body || snippet;
+      if (!r.title && !text) return;
+      const domain = hostOf(r.url ?? "");
+      const publishedAt = (r.published_at ?? "").slice(0, 10);
+      const meta = [domain, publishedAt].filter(Boolean).join("，");
       lines.push(
-        `[${lines.length + 1}] ${r.title}${meta ? `（${meta}）` : ""}\n${snippet}`,
+        `[${lines.length + 1}] ${r.title}${meta ? `（${meta}）` : ""}${body ? "（正文摘录）" : "（搜索摘要）"}\n${text}`,
       );
-      // 展示的参考来源要求标题本身相关，避免列出自动生成的无关标题。
-      if (r.url && scoreOf(r.title ?? "") >= 1 && !seenUrls.has(r.url) && sources.length < 5) {
-        seenUrls.add(r.url);
-        sources.push({ title: r.title || r.url, url: r.url });
-      }
-    }
+      sources.push({
+        title: r.title || r.url || "",
+        url: r.url ?? "",
+        domain,
+        publishedAt,
+        hasBody: Boolean(body),
+      });
+    });
     return { material: lines.join("\n\n"), sources };
   } catch {
     // 搜不到参考材料时只凭标题生成，提示词会要求明说信息不足。
@@ -2499,16 +3089,16 @@ function buildSummaryPrompt(
     `标题：${item.title}`,
     material ? `参考材料：\n${material}` : "参考材料：无。",
     "",
-    "按下面格式输出，每项 1-2 句、简洁，不要其它文字：",
+    "按下面格式输出，每项 1-2 句、简洁，不要其它文字。要点每条末尾标注依据的参考材料编号，如 [1]；没有材料依据的要点不要写：",
     "概述：这条大概讲什么",
     "发生了什么：",
     "为什么火：",
     "各方说法：",
-    "要点：用分号分隔 3 条",
+    "要点：用分号分隔 3 条，每条末尾带来源编号如 [1]",
   ].join("\n");
 }
 
-function parseSummaryContent(content: string): Omit<SummaryOut, "sources" | "model" | "generatedAt"> | null {
+function parseSummaryContent(content: string): Omit<SummaryOut, "sources" | "materialNote" | "model" | "generatedAt"> | null {
   // 首选分行标签格式，兼容模型偶尔输出的 JSON。
   const labeled: Record<string, string> = {};
   let current = "";
@@ -2625,6 +3215,7 @@ function generateSummary(
     const summary: SummaryOut = {
       ...parsed,
       sources,
+      materialNote: materialNoteOf(sources),
       model: result.model,
       generatedAt: Date.now(),
     };
@@ -2656,6 +3247,47 @@ function generateSummary(
   });
 }
 
+// 同一事件在不同榜上（如《流浪地球3》在知乎和 B站）不重复生成：
+// 找近期已生成的同事件概述复用。标题归一化相同/包含，或稀有字组
+// 重合过半才算同一事件，避免把同话题的不同事串在一起。
+function sameEventTitle(a: string, b: string): boolean {
+  const normalize = (t: string) => t.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  const na = normalize(a);
+  const nb = normalize(b);
+  if (na.length >= 4 && nb.length >= 4 && (na === nb || na.includes(nb) || nb.includes(na))) {
+    return true;
+  }
+  const ga = eventGrams(a);
+  const gb = eventGrams(b);
+  if (ga.size === 0 || gb.size === 0) return false;
+  const shared = [...ga].filter((g) => gb.has(g)).length;
+  return shared >= 2 && shared / Math.min(ga.size, gb.size) >= 0.5;
+}
+
+async function findReusableSummary(
+  ctx: Ctx,
+  board: BoardOut,
+  item: Item,
+): Promise<SummaryOut | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.summaries)
+    .where(
+      and(
+        like(schema.summaries.cacheKey, "zh2:%"),
+        gt(schema.summaries.createdAt, Date.now() - summaryCacheMs(board)),
+      ),
+    )
+    .orderBy(desc(schema.summaries.createdAt))
+    .limit(200);
+  const ownKey = summaryCacheKey(board.key, item.title, item.url);
+  const match = rows.find(
+    (r) => r.cacheKey !== ownKey && sameEventTitle(r.title, item.title),
+  );
+  return match ? loadCachedSummary(ctx, match.cacheKey) : null;
+}
+
 function friendlyError(message: string): string {
   if (/ECONNRESET|socket connection was closed/i.test(message)) return "连接被上游重置";
   if (/aborted|timeout/i.test(message)) return "请求超时";
@@ -2676,9 +3308,11 @@ function shanghaiDateText(ts: number): string {
 
 // ---------- 跨平台事件聚合 ----------
 // 把同一件事在多个榜单上的条目聚成一张事件卡：中文标题取 3/4 字组、
-// 英文取词组与带数字的词，按稀有度打分贪心聚类（与簇内任一条强
-// 相关才并入，避免链式漂移把同话题的不同事串成一团）。话题词
-// （具身智能/大模型/回购公司股份等）不作聚合依据。
+// 英文取词组与带数字的词，构成稀疏 TF-IDF 向量做余弦相似度聚类
+// （与簇内任一条相似度达标才并入，避免链式漂移）。综合热度把各榜
+// 名次与热度值归一化后合成 0-100 分。话题词（具身智能/大模型等）
+// 不作聚合依据；人工修正（移出误聚条目/改标题）存 event_corrections。
+// 注：Muse 运行时无 pgvector/嵌入模型服务，向量为 TF-IDF 稀疏向量。
 
 const EVENT_GENERIC = [
   "回应", "官方", "发布", "表示", "宣布", "最新", "今日", "今年", "如何",
@@ -2737,16 +3371,48 @@ interface EventItem {
   prevRank: number | null;
 }
 
-function clusterEvents(boards: BoardOut[]): {
+interface EventCorrection {
+  kind: "exclude_item" | "rename";
+  eventTitle: string;
+  boardKey: string;
+  itemTitle: string;
+  newTitle: string;
+}
+
+function clusterEvents(
+  boards: BoardOut[],
+  corrections: EventCorrection[] = [],
+): {
   title: string;
   boardCount: number;
   bestRank: number;
   score: number;
   items: EventItem[];
 }[] {
-  const pool: (EventItem & { grams: Set<string>; order: number })[] = [];
+  const excluded = new Set(
+    corrections
+      .filter((c) => c.kind === "exclude_item")
+      .map((c) => `${c.boardKey}\u0000${c.itemTitle}`),
+  );
+  const renames = new Map(
+    corrections.filter((c) => c.kind === "rename").map((c) => [c.eventTitle, c.newTitle]),
+  );
+  const pool: (EventItem & {
+    grams: Set<string>;
+    order: number;
+    vector: Map<string, number>;
+    norm: number;
+    heatNorm: number;
+  })[] = [];
   boards.forEach((board, order) => {
-    for (const item of board.items.slice(0, 20)) {
+    const top = board.items.slice(0, 20);
+    const maxHot = Math.max(0, ...top.map((i) => hotValue(i.hot)));
+    for (const item of top) {
+      if (excluded.has(`${board.key}\u0000${item.title}`)) continue;
+      const rankScore = Math.max(0, (21 - Math.min(item.rank, 20)) / 20);
+      const hv = hotValue(item.hot);
+      const hotScore =
+        hv > 0 && maxHot > 0 ? Math.log1p(hv) / Math.log1p(maxHot) : rankScore;
       pool.push({
         boardKey: board.key,
         boardName: board.name,
@@ -2760,36 +3426,46 @@ function clusterEvents(boards: BoardOut[]): {
         prevRank: item.prevRank,
         grams: eventGrams(item.title),
         order,
+        vector: new Map(),
+        norm: 0,
+        // 归一化热度：名次分与榜内相对热度各占一部分，跨榜可比。
+        heatNorm: 0.6 * rankScore + 0.4 * hotScore,
       });
     }
   });
+  // TF-IDF 向量：稀有字组权重高，常见话题词权重低。
   const df = new Map<string, number>();
   for (const item of pool) {
     for (const gram of item.grams) df.set(gram, (df.get(gram) ?? 0) + 1);
   }
+  for (const item of pool) {
+    let normSq = 0;
+    for (const gram of item.grams) {
+      const idf = Math.log((pool.length + 1) / ((df.get(gram) ?? 0) + 1)) + 1;
+      item.vector.set(gram, idf);
+      normSq += idf * idf;
+    }
+    item.norm = Math.sqrt(normSq) || 1;
+  }
   const normalize = (t: string) => t.toLowerCase().replace(/[^\w\u4e00-\u9fff]/g, "");
-  const matchScore = (
-    a: (typeof pool)[number],
-    b: (typeof pool)[number],
-  ): number => {
-    const na = normalize(a.title);
-    if (na.length >= 4 && na === normalize(b.title)) return 10;
-    const shared = [...a.grams].filter(
-      (g) => b.grams.has(g) && (df.get(g) ?? 0) <= 10,
-    );
-    if (shared.length === 0) return 0;
-    const cjk = shared.filter((g) => /[\u4e00-\u9fff]/.test(g) && !/^\d/.test(g));
-    const other = shared.length - cjk.length;
-    const score = shared.reduce((sum, g) => sum + 2 / (df.get(g) ?? 1), 0);
-    if (cjk.length >= 2 && score >= 0.55) return score;
-    if (cjk.length >= 1 && other >= 1 && score >= 0.8) return score;
-    if (other >= 2 && score >= 0.8) return score;
-    return 0;
+  const cosine = (a: (typeof pool)[number], b: (typeof pool)[number]): number => {
+    if (normalize(a.title).length >= 4 && normalize(a.title) === normalize(b.title)) return 1;
+    const [small, big] = a.vector.size <= b.vector.size ? [a, b] : [b, a];
+    let dot = 0;
+    let shared = 0;
+    for (const [gram, w] of small.vector) {
+      const other = big.vector.get(gram);
+      if (other !== undefined && (df.get(gram) ?? 0) <= 12) {
+        dot += w * other;
+        shared++;
+      }
+    }
+    if (shared < 2) return 0;
+    return dot / (a.norm * b.norm);
   };
 
   const sorted = [...pool].sort((a, b) => a.rank - b.rank || a.order - b.order);
   const clusters: (typeof pool)[] = [];
-  // gram -> 簇下标，只和共享 gram 的簇比，避免全量两两比较。
   const gramToClusters = new Map<string, Set<number>>();
   for (const item of sorted) {
     const candidateIdx = new Set<number>();
@@ -2801,14 +3477,14 @@ function clusterEvents(boards: BoardOut[]): {
     for (const idx of candidateIdx) {
       const cluster = clusters[idx];
       if (!cluster || cluster.some((x) => x.boardKey === item.boardKey)) continue;
-      const score = Math.max(...cluster.map((x) => matchScore(item, x)));
+      const score = Math.max(...cluster.map((x) => cosine(item, x)));
       if (score > bestScore) {
         bestScore = score;
         bestIdx = idx;
       }
     }
     let targetIdx: number;
-    if (bestIdx >= 0 && bestScore > 0) {
+    if (bestIdx >= 0 && bestScore >= 0.22) {
       clusters[bestIdx]?.push(item);
       targetIdx = bestIdx;
     } else {
@@ -2825,31 +3501,58 @@ function clusterEvents(boards: BoardOut[]): {
   return clusters
     .filter((c) => new Set(c.map((x) => x.boardKey)).size >= 2)
     .map((cluster) => {
-      const items = [...cluster]
-        .sort((a, b) => a.rank - b.rank || a.order - b.order)
-        .map(({ grams: _grams, order: _order, ...rest }) => rest);
+      const rawItems = [...cluster].sort((a, b) => a.rank - b.rank || a.order - b.order);
+      const items = rawItems.map(
+        ({ grams: _g, order: _o, vector: _v, norm: _n, heatNorm: _h, ...rest }) => rest,
+      );
       const boardCount = new Set(items.map((x) => x.boardKey)).size;
       const bestRank = Math.min(...items.map((x) => x.rank));
-      // 代表标题：名次靠前里最短的一条，通常最干净。
       const head = items.filter((x) => x.rank <= 3);
-      const title =
+      const rawTitle =
         head.length > 0
-          ? ([...head].sort((a, b) => a.title.length - b.title.length)[0]
-              ?.title ?? "")
+          ? ([...head].sort((a, b) => a.title.length - b.title.length)[0]?.title ?? "")
           : (items[0]?.title ?? "");
-      const score =
-        boardCount * 100 +
-        items.reduce((sum, x) => sum + Math.max(0, 21 - x.rank), 0);
+      const title = renames.get(rawTitle) ?? rawTitle;
+      // 综合热度 0-100：覆盖榜单数 45 分 + 归一化热度均值 35 分 + 最高名次 20 分。
+      const avgHeat =
+        rawItems.reduce((sum, x) => sum + x.heatNorm, 0) / Math.max(1, rawItems.length);
+      const score = Math.round(
+        (Math.min(boardCount, 10) / 10) * 45 +
+          avgHeat * 35 +
+          (Math.max(0, 21 - Math.min(bestRank, 20)) / 20) * 20,
+      );
       return { title, boardCount, bestRank, score, items };
     })
-    .sort((a, b) => b.score - a.score)
+    .sort((a, b) => b.score - a.score || b.boardCount - a.boardCount)
     .slice(0, 40);
+}
+
+// AI 大事里提到的榜单条目：结构化存下来，点开跳对应条目详情页。
+const digestItemSchema = z.object({
+  boardKey: z.string(),
+  boardName: z.string(),
+  subtitle: z.string(),
+  source: boardSchema.shape.source,
+  updateTime: z.string(),
+  rank: z.number(),
+  title: z.string(),
+  hot: z.string(),
+  url: z.string(),
+});
+type DigestItem = z.infer<typeof digestItemSchema>;
+
+function parseDigestItems(json: string): DigestItem[] {
+  try {
+    return z.array(digestItemSchema).parse(JSON.parse(json));
+  } catch {
+    return [];
+  }
 }
 
 export const Actions = {
   getBoards: defineAction({
     description:
-      "按需读取缓存热榜和 59 入口覆盖情况：scope=pinned 只回精选 9 源、mine 只回个人频道关注的榜、category 只回该分类、all 回全部、none 只回覆盖情况；每榜先回前 15 条（展开时用 getBoard 拉全量），条目带与上一轮对比的旧名次。缓存为空或超过 15 分钟时自动刷新后再返回。",
+      "按需读取缓存热榜和 59 入口覆盖情况：scope=pinned 只回精选 9 源、mine 只回个人频道关注的榜、category 只回该分类、all 回全部、none 只回覆盖情况；每榜先回前 15 条（展开时用 getBoard 拉全量），条目带与上一轮对比的旧名次和分级刷新间隔。缓存为空时全量刷新，有榜单到期时只刷新到期的榜。已下线的源不展示。",
     request: z.object({
       scope: z.enum(["pinned", "all", "category", "none", "mine"]).default("all"),
       category: z.string().max(20).default(""),
@@ -2857,15 +3560,25 @@ export const Actions = {
     response: boardsResponse,
     privileged: [aiContracts.fetch36kr, aiContracts.fetchSlow],
     async handler(ctx, args): Promise<z.infer<typeof boardsResponse>> {
-      let boards = await loadBoards(ctx, 15);
-      if (boards.length === 0 || Date.now() - lastFetchedAt(boards) > AUTO_REFRESH_MS) {
-        try {
-          await refreshAll(ctx);
-          boards = await loadBoards(ctx, 15);
-        } catch {
-          // 上游失败时先给缓存（可能为空），页面上有刷新按钮可重试。
+      let boards = await loadBoards(ctx, 15, true);
+      try {
+        if (boards.length === 0) {
+          await refreshAll(ctx, "all");
+          boards = await loadBoards(ctx, 15, true);
+        } else if ((await dueBoardKeys(ctx, Date.now())).size > 0) {
+          // 分级刷新只打到期的榜；先给缓存不阻塞首屏，后台进队列刷新
+          // （定时任务每 5 分钟也会跑 due 刷新保底）。缓存很旧时才等它。
+          if (Date.now() - lastFetchedAt(boards) > 60 * 60 * 1000) {
+            await refreshAll(ctx, "due");
+            boards = await loadBoards(ctx, 15, true);
+          } else {
+            void refreshAll(ctx, "due").catch(() => undefined);
+          }
         }
+      } catch {
+        // 上游失败时先给缓存（可能为空），页面上有刷新按钮可重试。
       }
+      const enabledBoards = boards.filter((b) => !b.disabled);
       // 趋势记录首次启用：还没有任何快照时，用当前榜单存第一份，
       // 之后的升降与曲线从这里开始积累。
       const db = ctx.db<typeof schema>();
@@ -2879,6 +3592,7 @@ export const Actions = {
           await recordSnapshot(ctx, board.key, board.items, Date.now(), true);
         }
       }
+      await ensureHistoryBackfill(ctx).catch(() => undefined);
       const favoriteKeys = await getFavoriteKeys(ctx);
       const unread = await db
         .select({ id: schema.alerts.id })
@@ -2888,18 +3602,18 @@ export const Actions = {
         args.scope === "none"
           ? []
           : args.scope === "pinned"
-            ? boards.filter((b) => b.pinned)
+            ? enabledBoards.filter((b) => b.pinned)
             : args.scope === "mine"
               ? favoriteKeys
-                  .map((key) => boards.find((b) => b.key === key))
+                  .map((key) => enabledBoards.find((b) => b.key === key))
                   .filter((b): b is BoardOut => Boolean(b))
               : args.scope === "category"
-                ? boards.filter((b) =>
+                ? enabledBoards.filter((b) =>
                     PLAN_CATALOG.some(
                       (entry) => entry.key === b.key && entry.category === args.category,
                     ),
                   )
-                : boards;
+                : enabledBoards;
       return {
         boards: visible,
         ...planWithStatus(boards),
@@ -2942,7 +3656,7 @@ export const Actions = {
 
   searchAll: defineAction({
     description:
-      "全站搜索：同时搜全部榜单条目标题、已生成的 AI 概述和定时任务推送，返回分组结果。",
+      "全站搜索：同时搜全部榜单条目标题、已生成的 AI 概述、AI 大事和历史索引（关键词历史上出现次数、首次上榜时间、最佳名次、涉及榜单），返回分组结果。",
     request: z.object({ keyword: z.string().trim().min(1).max(60) }),
     response: z.object({
       items: z.array(
@@ -2973,6 +3687,26 @@ export const Actions = {
           createdAt: z.number(),
         }),
       ),
+      // 历史上榜记录：同一关键词在各榜的历史条目与汇总统计。
+      history: z.array(
+        z.object({
+          boardKey: z.string(),
+          boardName: z.string(),
+          title: z.string(),
+          url: z.string(),
+          firstSeenAt: z.number(),
+          lastSeenAt: z.number(),
+          bestRank: z.number(),
+          appearances: z.number(),
+        }),
+      ),
+      historyStats: z.object({
+        totalAppearances: z.number(),
+        titleCount: z.number(),
+        boardCount: z.number(),
+        firstSeenAt: z.number().nullable(),
+        bestRank: z.number().nullable(),
+      }),
     }),
     async handler(ctx, args) {
       const kw = args.keyword.toLowerCase();
@@ -3019,6 +3753,13 @@ export const Actions = {
         .where(or(like(schema.digests.title, likeKw), like(schema.digests.body, likeKw)))
         .orderBy(desc(schema.digests.id))
         .limit(20);
+      await ensureHistoryBackfill(ctx);
+      const historyRows = await db
+        .select()
+        .from(schema.itemHistory)
+        .where(like(schema.itemHistory.title, likeKw))
+        .orderBy(desc(schema.itemHistory.lastSeenAt))
+        .limit(100);
       return {
         items,
         // 只展示中文版概述缓存（zh2），旧缓存不再露出。
@@ -3039,14 +3780,38 @@ export const Actions = {
           excerpt: stripModelMention(r.body).replace(/\s+/g, " ").slice(0, 160),
           createdAt: r.createdAt,
         })),
+        history: historyRows.map((r) => ({
+          boardKey: r.boardKey,
+          boardName: boardNameOf(r.boardKey),
+          title: r.title,
+          url: r.url,
+          firstSeenAt: r.firstSeenAt,
+          lastSeenAt: r.lastSeenAt,
+          bestRank: r.bestRank,
+          appearances: r.appearances,
+        })),
+        historyStats: {
+          totalAppearances: historyRows.reduce((sum, r) => sum + r.appearances, 0),
+          titleCount: historyRows.length,
+          boardCount: new Set(historyRows.map((r) => r.boardKey)).size,
+          firstSeenAt: historyRows.length
+            ? Math.min(...historyRows.map((r) => r.firstSeenAt))
+            : null,
+          bestRank: historyRows.length
+            ? Math.min(...historyRows.map((r) => r.bestRank))
+            : null,
+        },
       };
     },
   }),
 
   refreshBoards: defineAction({
     description:
-      "刷新全部热榜并更新缓存：覆盖 v3 方案 59 入口中可接通的源，vvhan 还在更新的走 vvhan，停更或没提供的走自建直连，AI/科技走官方免费源（GitHub/HF/arXiv/HN/RSS），财联社/雪球/懂球帝走 NewsNow 中转，贴吧/豆瓣讨论走 DailyHotApi 中转，36氪官方接口直连（中转兜底）；force=false 时 5 分钟缓存未过期则直接返回缓存，定时任务和手动刷新用 force=true。",
-    request: z.object({ force: z.boolean().default(false) }),
+      "刷新热榜并更新缓存（进刷新队列串行执行）：mode=all 全量刷新全部可接通源（手动刷新用），mode=due 只刷新到期的榜——综合社交 10 分钟、科技/财经 30 分钟、AI 资讯 60 分钟、天榜/周榜按日/周（定时任务每 5 分钟调用）；已下线的源不刷新。force=false 时 5 分钟缓存未过期直接返回缓存。",
+    request: z.object({
+      force: z.boolean().default(false),
+      mode: z.enum(["all", "due"]).default("all"),
+    }),
     response: z.object({
       ok: z.boolean(),
       boardCount: z.number(),
@@ -3066,7 +3831,7 @@ export const Actions = {
           note: "缓存未过期（5 分钟内），未重新调用上游",
         };
       }
-      if (boards.length > 0 && args.force && age < ANTI_SPAM_MS) {
+      if (boards.length > 0 && args.force && args.mode === "all" && age < ANTI_SPAM_MS) {
         return {
           ok: true,
           boardCount: boards.length,
@@ -3075,7 +3840,7 @@ export const Actions = {
         };
       }
       try {
-        const result = await refreshAll(ctx);
+        const result = await refreshAll(ctx, args.mode);
         const parts = [`vvhan ${result.vvhanCount} 个`];
         if (result.selfNames.length > 0) {
           parts.push(`自建/官方/中转 ${result.selfNames.length} 个`);
@@ -3090,7 +3855,10 @@ export const Actions = {
           ok: true,
           boardCount: result.count,
           fetchedAt: Date.now(),
-          note: `已更新 ${result.count} 个榜单（${parts.join("；")}）`,
+          note:
+            result.count === 0 && args.mode === "due"
+              ? "没有到期的榜单，未调用上游"
+              : `已更新 ${result.count} 个榜单（${parts.join("；")}）`,
         };
       } catch (e) {
         return {
@@ -3116,6 +3884,9 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const fetchedAt = Date.now();
+      if ((await disabledBoardKeys(ctx)).has(args.key)) {
+        return { ok: false, note: "这个源已下线，在「我的」源健康面板可恢复", board: null };
+      }
       try {
         if (PREFER_SELF.has(args.key) && SELF_SOURCES[args.key]) {
           try {
@@ -3184,7 +3955,12 @@ export const Actions = {
         );
         await db
           .update(schema.boards)
-          .set({ status: "error", lastError: message })
+          .set({
+            status: "error",
+            lastError: message,
+            failureCount: sql`${schema.boards.failureCount} + 1`,
+            lastAttemptAt: Date.now(),
+          })
           .where(eq(schema.boards.key, args.key));
         ctx.invalidateQueries();
         const boards = await loadBoards(ctx);
@@ -3199,7 +3975,7 @@ export const Actions = {
 
   getItemSummary: defineAction({
     description:
-      "取某条热榜条目的 AI 概述（详情页用）：先读 24 小时缓存，没有或 force=true 时先搜参考材料再整理生成概述/发生了什么/为什么火/各方说法/要点并缓存，全部用简体中文解释（国外信息也翻译成中文说明）；条目必须在当前榜单缓存里，失败时返回 error 状态、不编造内容。",
+      "取某条热榜条目的 AI 概述（详情页用）：先读按榜单节奏分级的缓存（实时榜 6 小时、日更 24 小时、慢变 72 小时），同事件在别的榜已有新鲜概述则复用；没有或 force=true 时搜参考材料、抓得分最高 1-2 条来源正文再整理生成概述/发生了什么/为什么火/各方说法/要点（要点带来源编号）并缓存，全部用简体中文解释；失败时返回 error 状态、不编造内容。",
     request: z.object({
       boardKey: z.string().min(1).max(40),
       title: z.string().trim().min(1).max(500),
@@ -3233,8 +4009,15 @@ export const Actions = {
 
       const cacheKey = summaryCacheKey(board.key, item.title, item.url);
       const cached = await loadCachedSummary(ctx, cacheKey);
-      if (cached && !args.force && Date.now() - cached.generatedAt < SUMMARY_CACHE_MS) {
+      if (cached && !args.force && Date.now() - cached.generatedAt < summaryCacheMs(board)) {
         return { ok: true, status: "cached", note: "已缓存的概述", summary: cached };
+      }
+      // 同事件在别的榜已有新鲜概述就复用，不重复花模型调用。
+      if (!args.force) {
+        const reused = await findReusableSummary(ctx, board, item);
+        if (reused) {
+          return { ok: true, status: "cached", note: "同事件已整理的概述", summary: reused };
+        }
       }
       // 生成要花站主中转站的额度：非站主只看已缓存的概述。
       if (ctx.viewer && !ctx.viewer.isOwner) {
@@ -3253,7 +4036,7 @@ export const Actions = {
 
   prewarmSummaries: defineAction({
     description:
-      "预热 AI 概述：为精选 9 源前 10 名里还没有新鲜缓存的条目提前生成概述（每轮最多 maxItems 条、3 路并行），点开详情直接有得看。页面打开/刷新后和定时任务都会调用，已缓存的跳过。",
+      "预热 AI 概述：按优先级为还没有新鲜缓存的条目提前生成概述——先精选 9 源前 10 名，再其他榜前 3 名、精选 11-20 名、其他榜 4-10 名（每轮最多 maxItems 条、4 路并行、单模型省额度），同事件已有概述的跳过，点开详情直接有得看。页面打开/刷新后和定时任务都会调用。",
     request: z.object({
       maxItems: z.number().int().positive().max(12).default(6),
     }),
@@ -3271,24 +4054,41 @@ export const Actions = {
       const boards = await loadBoards(ctx);
       const db = ctx.db<typeof schema>();
       const cachedRows = await db
-        .select({ cacheKey: schema.summaries.cacheKey, createdAt: schema.summaries.createdAt })
-        .from(schema.summaries);
-      const fresh = new Set(
-        cachedRows
-          .filter((r) => Date.now() - r.createdAt < SUMMARY_CACHE_MS)
-          .map((r) => r.cacheKey),
-      );
-      const candidates: { board: BoardOut; item: Item }[] = [];
-      for (const board of boards.filter((b) => b.pinned)) {
-        for (const item of board.items.slice(0, 10)) {
-          if (!fresh.has(summaryCacheKey(board.key, item.title, item.url))) {
-            candidates.push({ board, item });
-          }
+        .select({
+          cacheKey: schema.summaries.cacheKey,
+          title: schema.summaries.title,
+          createdAt: schema.summaries.createdAt,
+        })
+        .from(schema.summaries)
+        .where(like(schema.summaries.cacheKey, "zh2:%"));
+      // 已有新鲜概述（含同事件在别的榜生成的）就不用再预热这条。
+      const covered = (board: BoardOut, item: Item) =>
+        cachedRows.some(
+          (r) =>
+            Date.now() - r.createdAt < summaryCacheMs(board) &&
+            (r.cacheKey === summaryCacheKey(board.key, item.title, item.url) ||
+              sameEventTitle(r.title, item.title)),
+        );
+      const candidates: { board: BoardOut; item: Item; tier: number }[] = [];
+      for (const board of boards) {
+        for (const item of board.items.slice(0, 20)) {
+          const tier = board.pinned
+            ? item.rank <= 10
+              ? 0
+              : 2
+            : item.rank <= 3
+              ? 1
+              : item.rank <= 10
+                ? 3
+                : -1;
+          if (tier < 0 || covered(board, item)) continue;
+          candidates.push({ board, item, tier });
         }
       }
-      // 先补各榜榜首，再往下排。
+      // 先补精选榜首，再扩到其他榜和更靠后的名次。
       candidates.sort(
         (x, y) =>
+          x.tier - y.tier ||
           x.item.rank - y.item.rank ||
           PINNED_ORDER.indexOf(x.board.key) - PINNED_ORDER.indexOf(y.board.key),
       );
@@ -3311,7 +4111,7 @@ export const Actions = {
         remaining: candidates.length - generated,
         note:
           candidates.length === 0
-            ? "精选前 10 名概述都已缓存"
+            ? "预热范围内的概述都已缓存"
             : `预热生成 ${generated}/${batch.length} 条，还剩 ${candidates.length - generated} 条待补`,
       };
     },
@@ -3319,8 +4119,11 @@ export const Actions = {
 
   generateDigest: defineAction({
     description:
-      "生成一条 AI 大事并写入 AI 大事板块：daily=AI 每日大事、weekly=AI 每周大事（基于当前 AI 相关榜单标题整理，全部中文解释、不编造标题外细节）、health=源巡检（覆盖/失败/停更清单）。同日同类已生成则不重复。",
-    request: z.object({ kind: z.enum(["daily", "weekly", "health"]) }),
+      "生成一条 AI 大事并写入 AI 大事板块：daily=AI 每日大事、weekly=AI 每周大事（标题带一周日期范围，基于当前 AI 相关榜单标题整理，全部中文解释、不编造标题外细节，每条大事关联对应榜单条目可点开详情；与另一类大事近 7 天讲过的话题去重不重复）、health=源巡检（覆盖/失败/停更清单）。同日同类已生成且 force=false 则不重复；force=true 重新生成并覆盖当天那条。",
+    request: z.object({
+      kind: z.enum(["daily", "weekly", "health"]),
+      force: z.boolean().default(false),
+    }),
     response: z.object({
       ok: z.boolean(),
       id: z.number().nullable(),
@@ -3331,23 +4134,26 @@ export const Actions = {
     async handler(ctx, args) {
       assertOwner(ctx, "生成推送");
       const boards = await loadBoards(ctx);
-      const dateText = shanghaiDateText(Date.now());
+      const now = Date.now();
+      const dateText = shanghaiDateText(now);
+      const weekRange = `${shanghaiDateText(now - 6 * 24 * 60 * 60 * 1000)}-${dateText}`;
       const title =
         args.kind === "daily"
           ? `AI 每日大事 · ${dateText}`
           : args.kind === "weekly"
-            ? `AI 每周大事 · ${dateText}`
+            ? `AI 每周大事 · ${weekRange}`
             : `源巡检 · ${dateText}`;
       const db = ctx.db<typeof schema>();
       const existing = await db
         .select({ id: schema.digests.id })
         .from(schema.digests)
         .where(eq(schema.digests.title, title));
-      if (existing[0]) {
+      if (existing[0] && !args.force) {
         return { ok: true, id: existing[0].id, title, note: "今天这条已生成，不重复推送" };
       }
 
       let body = "";
+      let digestItems: DigestItem[] = [];
       if (args.kind === "health") {
         const { coverage } = planWithStatus(boards);
         const failed = boards.filter((b) => b.status === "error");
@@ -3371,25 +4177,73 @@ export const Actions = {
             ? ["jiqizhixin", "qbitai", "aibase", "labs", "hfPapers", "pwc", "ghDaily", "hnAi", "phAi", "modelscope"]
             : ["ghWeekly", "hfModels", "arxiv", "jiqizhixin", "qbitai", "aibase", "labs", "hfPapers", "pwc", "hnAi"];
         const perBoard = args.kind === "daily" ? 6 : 8;
-        const lines: string[] = [];
+        // 候选条目编号后给模型选，选中的编号解析回榜单条目存结构化链接；
+        // 同一事件多榜出现只留一条候选。
+        const candidates: DigestItem[] = [];
         for (const key of keys) {
           const board = boards.find((b) => b.key === key);
-          if (!board || board.items.length === 0) continue;
-          lines.push(
-            `【${board.name} ${board.subtitle}】\n` +
-              board.items.slice(0, perBoard).map((i) => `- ${i.title}`).join("\n"),
-          );
+          if (!board) continue;
+          for (const item of board.items.slice(0, perBoard)) {
+            if (candidates.some((c) => sameEventTitle(c.title, item.title))) continue;
+            candidates.push({
+              boardKey: board.key,
+              boardName: board.name,
+              subtitle: board.subtitle,
+              source: board.source,
+              updateTime: board.updateTime,
+              rank: item.rank,
+              title: item.title,
+              hot: item.hot,
+              url: item.url,
+            });
+          }
         }
-        if (lines.length === 0) {
+        if (candidates.length === 0) {
           return { ok: false, id: null, title, note: "AI 相关榜单暂无数据，先刷新榜单再生成" };
         }
+        // 与另一类大事去重：近 7 天每日/每周讲过的话题不再重复讲。
+        const otherKind = args.kind === "daily" ? "weekly" : "daily";
+        const recentOther = await db
+          .select()
+          .from(schema.digests)
+          .where(
+            and(
+              eq(schema.digests.kind, otherKind),
+              gt(schema.digests.createdAt, now - 7 * 24 * 60 * 60 * 1000),
+            ),
+          )
+          .orderBy(desc(schema.digests.id))
+          .limit(7);
+        const coveredTitles: string[] = [];
+        for (const row of recentOther) {
+          for (const item of parseDigestItems(row.itemsJson)) coveredTitles.push(item.title);
+          // 旧大事没有结构化条目，从正文行首的标题部分提取已讲话题。
+          for (const line of row.body.split(/\n+/)) {
+            const head = line.split(/[:：]/)[0]?.trim() ?? "";
+            if (head.length >= 4 && head.length <= 60 && !head.startsWith("趋势观察")) {
+              coveredTitles.push(head);
+            }
+          }
+        }
+        const freshCandidates = candidates.filter(
+          (c) => !coveredTitles.some((t) => sameEventTitle(t, c.title)),
+        );
+        const pool = freshCandidates.length >= 5 ? freshCandidates : candidates;
+        const lines = pool.map(
+          (c, i) => `[${i + 1}] 【${c.boardName} ${c.subtitle}】${c.title}`,
+        );
         const prompt = [
-          `你是 AI 行业编辑。根据下面${args.kind === "daily" ? "今天" : "本周"}各 AI 榜单的标题，整理一份${args.kind === "daily" ? "每日" : "每周"}大事简报。`,
-          "只依据标题写，不编造标题里没有的数字、人名、时间、结论；同一件事在多个榜出现就合并成一条并注明多榜在榜。纯文本输出，不要 markdown 符号：先用一句话总览，然后 5-8 条大事，每条一行「标题：一两句说明」，最后一段「趋势观察：」基于标题归纳并说明是归纳。",
+          `你是 AI 行业编辑。根据下面${args.kind === "daily" ? "今天" : "本周（" + weekRange + "）"}各 AI 榜单的条目标题，整理一份${args.kind === "daily" ? "每日" : "每周"}大事简报。`,
+          "只依据标题写，不编造标题里没有的数字、人名、时间、结论。纯文本输出，不要 markdown 符号：第一行一句话总览；然后选 5-8 条大事，每条一行，格式「[编号] 中文标题：一两句说明」，编号必须是下面候选条目的编号；最后一行「趋势观察：」基于标题归纳并说明是归纳。候选标题是英文等外文时，必须先译成中文标题再写，禁止原样复制外文标题。",
+          coveredTitles.length > 0
+            ? `下面话题已在${otherKind === "daily" ? "每日" : "每周"}大事讲过，不要重复选：${coveredTitles.slice(0, 20).join("；")}`
+            : "",
           "全部用简体中文解释：国外榜单的英文等外文标题要翻译成中文再说明，不要照抄外文标题、不要输出整句英文；公司、产品、项目等专有名词可保留原文，但要用中文说明它是什么、发生了什么。",
           "",
-          lines.join("\n\n"),
-        ].join("\n");
+          lines.join("\n"),
+        ]
+          .filter(Boolean)
+          .join("\n");
         let result: { ok: boolean; model: string; content: string; error: string };
         try {
           result = await ctx.executePrivileged(aiContracts.generateSummary, {
@@ -3407,15 +4261,54 @@ export const Actions = {
         ) {
           return { ok: false, id: null, title, note: "整理失败，请稍后重试" };
         }
-        body = `${result.content.trim()}\n\n（基于 ${dateText} 各 AI 榜单标题整理，细节以原站为准。）`;
+        // 解析模型选中的编号 -> 对应榜单条目；正文里去掉编号标记。
+        const seenIdx = new Set<number>();
+        const bodyLines: string[] = [];
+        for (const line of result.content.trim().split(/\n+/)) {
+          const match = line.trim().match(/^\[(\d+)\]\s*(.*)$/);
+          if (match) {
+            const idx = Number(match[1]) - 1;
+            const candidate = pool[idx];
+            if (candidate && !seenIdx.has(idx)) {
+              seenIdx.add(idx);
+              digestItems.push(candidate);
+            }
+            if (match[2]) bodyLines.push(match[2]);
+          } else if (line.trim()) {
+            bodyLines.push(line.trim());
+          }
+        }
+        body = `${bodyLines.join("\n\n")}\n\n（基于 ${args.kind === "weekly" ? weekRange : dateText} 各 AI 榜单标题整理，细节以原站为准。）`;
       }
 
-      const inserted = await db
-        .insert(schema.digests)
-        .values({ kind: args.kind, title, body, createdAt: Date.now() })
-        .returning({ id: schema.digests.id });
+      const values = {
+        kind: args.kind,
+        title,
+        body,
+        itemsJson: JSON.stringify(digestItems),
+        createdAt: Date.now(),
+      };
+      let id: number | null = null;
+      if (existing[0] && args.force) {
+        await db
+          .update(schema.digests)
+          .set(values)
+          .where(eq(schema.digests.id, existing[0].id));
+        id = existing[0].id;
+      } else {
+        const inserted = await db
+          .insert(schema.digests)
+          .values(values)
+          .returning({ id: schema.digests.id });
+        id = inserted[0]?.id ?? null;
+      }
       ctx.invalidateQueries();
-      return { ok: true, id: inserted[0]?.id ?? null, title, note: "已生成并推送到展示区" };
+      return {
+        ok: true,
+        id,
+        title,
+        note: existing[0] && args.force ? "已重新生成并覆盖今天这条" : "已生成并推送到展示区",
+      };
     },
   }),
 
@@ -3448,7 +4341,8 @@ export const Actions = {
   }),
 
   listDigests: defineAction({
-    description: "列出定时任务推送到本页的最新内容（每日/每周解读、巡检报告等）。",
+    description:
+      "列出定时任务推送到本页的最新内容（每日/每周解读、巡检报告等）；最新一条每日、每周、源巡检始终包含在内，不会被更新的每日大事挤出列表。",
     request: z.object({ limit: z.number().int().positive().max(50).default(20) }),
     response: z.object({
       digests: z.array(
@@ -3457,23 +4351,44 @@ export const Actions = {
           kind: z.enum(["daily", "weekly", "health", "custom"]),
           title: z.string(),
           body: z.string(),
+          // 大事提到的榜单条目，点开跳对应条目详情页；旧大事为空。
+          items: z.array(digestItemSchema),
           createdAt: z.number(),
         }),
       ),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const rows = await db
+      const recent = await db
         .select()
         .from(schema.digests)
         .orderBy(desc(schema.digests.id))
         .limit(args.limit);
+      // 每周大事一周才一条，只按时间取最近 N 条会被每日大事挤掉；
+      // 把最新一条每日/每周/源巡检并进来，保证两类始终能展示。
+      const latestPerKind = await Promise.all(
+        (["daily", "weekly", "health"] as const).map((kind) =>
+          db
+            .select()
+            .from(schema.digests)
+            .where(eq(schema.digests.kind, kind))
+            .orderBy(desc(schema.digests.id))
+            .limit(1),
+        ),
+      );
+      const byId = new Map(recent.map((r) => [r.id, r]));
+      for (const rows of latestPerKind) {
+        const row = rows[0];
+        if (row) byId.set(row.id, row);
+      }
+      const rows = [...byId.values()].sort((a, b) => b.id - a.id);
       return {
         digests: rows.map((r) => ({
           id: r.id,
           kind: r.kind,
           title: r.title,
           body: stripModelMention(r.body),
+          items: parseDigestItems(r.itemsJson),
           createdAt: r.createdAt,
         })),
       };
@@ -3482,7 +4397,7 @@ export const Actions = {
 
   getEvents: defineAction({
     description:
-      "跨平台事件聚合：把当前各榜单前 20 名里同一件事的条目聚成事件卡（按标题稀有字组匹配），返回事件标题、上榜榜单数、最佳名次和各榜条目，按覆盖榜单数与名次排序。",
+      "跨平台事件聚合：把当前各榜单前 20 名里同一件事的条目聚成事件卡（TF-IDF 向量余弦相似度聚类），返回事件标题、上榜榜单数、最佳名次、归一化综合热度（0-100）和各榜条目；人工修正（移出误聚条目/改标题）会生效。",
     request: z.object({}),
     response: z.object({
       events: z.array(
@@ -3490,6 +4405,7 @@ export const Actions = {
           title: z.string(),
           boardCount: z.number(),
           bestRank: z.number(),
+          score: z.number(),
           items: z.array(
             z.object({
               boardKey: z.string(),
@@ -3510,8 +4426,10 @@ export const Actions = {
     }),
     async handler(ctx) {
       const boards = await loadBoards(ctx);
+      const db = ctx.db<typeof schema>();
+      const corrections = await db.select().from(schema.eventCorrections);
       return {
-        events: clusterEvents(boards).map(({ score: _score, ...event }) => event),
+        events: clusterEvents(boards, corrections),
         generatedAt: Date.now(),
       };
     },
@@ -3519,7 +4437,7 @@ export const Actions = {
 
   getItemTrend: defineAction({
     description:
-      "取某条榜单条目近 7 天的趋势记录（每次刷新存的前 20 名快照）：返回时间、名次、热度序列，详情页画排名/热度曲线用。历史从趋势功能上线后开始积累。",
+      "取某条榜单条目近 30 天的趋势记录（每次刷新存的前 50 名快照，7 天前降采样为每天一份）：返回时间、名次、热度序列，详情页画排名/热度曲线用。历史从趋势功能上线后开始积累。",
     request: z.object({
       boardKey: z.string().min(1).max(40),
       title: z.string().trim().min(1).max(500),
@@ -3537,7 +4455,7 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const since = Date.now() - 7 * 24 * 60 * 60 * 1000;
+      const since = Date.now() - 30 * 24 * 60 * 60 * 1000;
       const rows = await db
         .select()
         .from(schema.snapshots)
@@ -3602,8 +4520,21 @@ export const Actions = {
           maxRank: z.number(),
           enabled: z.boolean(),
           createdAt: z.number(),
+          entityType: z.enum(["keyword", "industry", "company", "person"]),
+          triggerType: z.enum(["rank", "jump", "resonance", "any"]),
+          jumpThreshold: z.number(),
+          resonanceBoards: z.number(),
+          quietEnabled: z.boolean(),
+          quietStart: z.number(),
+          quietEnd: z.number(),
+          pushEnabled: z.boolean(),
         }),
       ),
+      alertSettings: z.object({
+        webhookConfigured: z.boolean(),
+        webhookHost: z.string(),
+        pushSubscriptionCount: z.number(),
+      }),
       alerts: z.array(
         z.object({
           id: z.number(),
@@ -3615,6 +4546,9 @@ export const Actions = {
           url: z.string(),
           createdAt: z.number(),
           read: z.boolean(),
+          trigger: z.string(),
+          detail: z.string(),
+          pushStatus: z.string(),
         }),
       ),
       unreadAlerts: z.number(),
@@ -3657,7 +4591,28 @@ export const Actions = {
           maxRank: sub.maxRank,
           enabled: sub.enabled === 1,
           createdAt: sub.createdAt,
+          entityType: sub.entityType,
+          triggerType: sub.triggerType,
+          jumpThreshold: sub.jumpThreshold,
+          resonanceBoards: sub.resonanceBoards,
+          quietEnabled: sub.quietEnabled === 1,
+          quietStart: sub.quietStart,
+          quietEnd: sub.quietEnd,
+          pushEnabled: sub.pushEnabled === 1,
         })),
+        alertSettings: await (async () => {
+          const webhook = (await getPref(ctx, "alertWebhookUrl")).trim();
+          let host = "";
+          try { host = webhook ? new URL(webhook).host : ""; } catch { host = ""; }
+          const pushRows = await db
+            .select({ id: schema.pushSubscriptions.id })
+            .from(schema.pushSubscriptions);
+          return {
+            webhookConfigured: Boolean(webhook),
+            webhookHost: host,
+            pushSubscriptionCount: pushRows.length,
+          };
+        })(),
         alerts: alertRows.map((alert) => ({
           id: alert.id,
           keyword: alert.keyword,
@@ -3668,6 +4623,9 @@ export const Actions = {
           url: alert.url,
           createdAt: alert.createdAt,
           read: alert.readAt !== null,
+          trigger: alert.trigger,
+          detail: alert.detail,
+          pushStatus: alert.pushStatus,
         })),
         unreadAlerts: alertRows.filter((a) => a.readAt === null).length,
       };
@@ -3693,11 +4651,19 @@ export const Actions = {
 
   createSubscription: defineAction({
     description:
-      "新建关键词订阅预警：每次刷新后扫描榜单，标题含关键词且名次在上限内就生成站内预警（同条每天只报一次）。boardKey 为空表示全部榜单。仅站主可建，建后立即按当前榜单扫一遍。",
+      "新建订阅预警：entityType=keyword/company/person 按标题含关键词匹配（逗号分隔多别名），industry 按行业同义词扩展匹配；triggerType=rank 名次在上限内、jump 排名跃升达阈值、resonance 多个榜单同时命中、any 任一。夜间静默期内只记站内预警不站外推送。仅站主可建，建后立即扫一遍。",
     request: z.object({
       keyword: z.string().trim().min(1).max(60),
       boardKey: z.string().max(40).default(""),
       maxRank: z.number().int().min(1).max(50).default(10),
+      entityType: z.enum(["keyword", "industry", "company", "person"]).default("keyword"),
+      triggerType: z.enum(["rank", "jump", "resonance", "any"]).default("rank"),
+      jumpThreshold: z.number().int().min(1).max(50).default(10),
+      resonanceBoards: z.number().int().min(2).max(20).default(3),
+      quietEnabled: z.boolean().default(false),
+      quietStart: z.number().int().min(0).max(23).default(23),
+      quietEnd: z.number().int().min(0).max(23).default(7),
+      pushEnabled: z.boolean().default(true),
     }),
     response: z.object({ id: z.number(), alertCount: z.number() }),
     async handler(ctx, args) {
@@ -3711,6 +4677,14 @@ export const Actions = {
           maxRank: args.maxRank,
           enabled: 1,
           createdAt: Date.now(),
+          entityType: args.entityType,
+          triggerType: args.triggerType,
+          jumpThreshold: args.jumpThreshold,
+          resonanceBoards: args.resonanceBoards,
+          quietEnabled: args.quietEnabled ? 1 : 0,
+          quietStart: args.quietStart,
+          quietEnd: args.quietEnd,
+          pushEnabled: args.pushEnabled ? 1 : 0,
         })
         .returning({ id: schema.subscriptions.id });
       const alertCount = await evaluateSubscriptions(ctx).catch(() => 0);
@@ -3764,6 +4738,337 @@ export const Actions = {
         .update(schema.alerts)
         .set({ readAt: Date.now() })
         .where(isNull(schema.alerts.readAt));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  correctEvent: defineAction({
+    description:
+      "人工修正事件聚合：kind=exclude_item 把一条误聚条目移出事件（之后不再参与聚合），kind=rename 改事件标题。仅站主可改。",
+    request: z.object({
+      kind: z.enum(["exclude_item", "rename"]),
+      eventTitle: z.string().trim().min(1).max(500),
+      boardKey: z.string().max(40).default(""),
+      itemTitle: z.string().trim().max(500).default(""),
+      newTitle: z.string().trim().max(200).default(""),
+    }),
+    response: z.object({ ok: z.boolean(), note: z.string() }),
+    async handler(ctx, args) {
+      assertOwner(ctx, "修正事件聚合");
+      if (args.kind === "exclude_item" && (!args.boardKey || !args.itemTitle)) {
+        return { ok: false, note: "缺少要移出的条目" };
+      }
+      if (args.kind === "rename" && !args.newTitle) {
+        return { ok: false, note: "新标题不能为空" };
+      }
+      const db = ctx.db<typeof schema>();
+      await db
+        .insert(schema.eventCorrections)
+        .values({
+          kind: args.kind,
+          eventTitle: args.eventTitle,
+          boardKey: args.boardKey,
+          itemTitle: args.itemTitle,
+          newTitle: args.newTitle,
+          createdAt: Date.now(),
+        })
+        .onConflictDoUpdate({
+          target: [
+            schema.eventCorrections.kind,
+            schema.eventCorrections.eventTitle,
+            schema.eventCorrections.boardKey,
+            schema.eventCorrections.itemTitle,
+          ],
+          set: { newTitle: args.newTitle, createdAt: Date.now() },
+        });
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        note: args.kind === "rename" ? "事件标题已修正" : "该条目已移出事件聚合",
+      };
+    },
+  }),
+
+  getSourceHealth: defineAction({
+    description:
+      "源健康面板数据：每个源的状态、失败次数、最近成功/尝试时间、分级刷新间隔与下次到期、是否下线，刷新队列状态，以及 AI 概述反馈统计。",
+    request: z.object({}),
+    response: z.object({
+      sources: z.array(
+        z.object({
+          key: z.string(),
+          name: z.string(),
+          subtitle: z.string(),
+          category: z.string(),
+          source: z.string(),
+          status: z.enum(["ok", "error", "pending", "external"]),
+          disabled: z.boolean(),
+          failureCount: z.number(),
+          lastError: z.string().nullable(),
+          lastSuccessAt: z.number().nullable(),
+          lastAttemptAt: z.number().nullable(),
+          fetchedAt: z.number(),
+          updateTime: z.string(),
+          refreshMinutes: z.number(),
+          nextDueAt: z.number().nullable(),
+          itemCount: z.number(),
+        }),
+      ),
+      queue: z.object({
+        depth: z.number(),
+        lastRunAt: z.number().nullable(),
+        lastRunMode: z.string(),
+        lastRunCount: z.number(),
+        lastRunFailed: z.array(z.string()),
+      }),
+      feedback: z.object({
+        useful: z.number(),
+        notUseful: z.number(),
+        recent: z.array(
+          z.object({
+            boardKey: z.string(),
+            title: z.string(),
+            rating: z.number(),
+            createdAt: z.number(),
+          }),
+        ),
+      }),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.boards);
+      const byKey = new Map(rows.map((r) => [r.key, r]));
+      const seen = new Set<string>();
+      const sources = [];
+      for (const entry of PLAN_CATALOG) {
+        if (seen.has(entry.key)) continue;
+        seen.add(entry.key);
+        const row = byKey.get(entry.key);
+        const refreshMinutes = refreshMinutesFor(entry.key);
+        let itemCount = 0;
+        try {
+          itemCount = (JSON.parse(row?.itemsJson ?? "[]") as unknown[]).length;
+        } catch { itemCount = 0; }
+        sources.push({
+          key: entry.key,
+          name: entry.name,
+          subtitle: entry.subtitle,
+          category: entry.category,
+          source: row?.source ?? "",
+          status: entry.externalUrl
+            ? ("external" as const)
+            : !row
+              ? ("pending" as const)
+              : row.status,
+          disabled: row?.disabled === 1,
+          failureCount: row?.failureCount ?? 0,
+          lastError: row?.lastError ?? null,
+          lastSuccessAt: row?.lastSuccessAt ?? null,
+          lastAttemptAt: row?.lastAttemptAt ?? null,
+          fetchedAt: row?.fetchedAt ?? 0,
+          updateTime: row?.updateTime ?? "",
+          refreshMinutes,
+          nextDueAt: row
+            ? row.fetchedAt + refreshMinutes * 60 * 1000
+            : null,
+          itemCount,
+        });
+      }
+      const feedbackRows = await db
+        .select()
+        .from(schema.summaryFeedback)
+        .orderBy(desc(schema.summaryFeedback.id))
+        .limit(200);
+      return {
+        sources,
+        queue: {
+          depth: refreshQueueDepth,
+          lastRunAt: lastRefreshRun?.at ?? null,
+          lastRunMode: lastRefreshRun?.mode ?? "",
+          lastRunCount: lastRefreshRun?.count ?? 0,
+          lastRunFailed: lastRefreshRun?.failedNames ?? [],
+        },
+        feedback: {
+          useful: feedbackRows.filter((r) => r.rating > 0).length,
+          notUseful: feedbackRows.filter((r) => r.rating < 0).length,
+          recent: feedbackRows.slice(0, 10).map((r) => ({
+            boardKey: r.boardKey,
+            title: r.title,
+            rating: r.rating,
+            createdAt: r.createdAt,
+          })),
+        },
+      };
+    },
+  }),
+
+  setBoardDisabled: defineAction({
+    description:
+      "单源下线/恢复：下线后该榜不再展示、不再刷新（缓存保留），恢复后重新参与分级刷新。仅站主可改。",
+    request: z.object({
+      key: z.string().min(1).max(40),
+      disabled: z.boolean(),
+    }),
+    response: z.object({ ok: z.boolean(), note: z.string() }),
+    async handler(ctx, args) {
+      assertOwner(ctx, "下线或恢复数据源");
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select({ key: schema.boards.key })
+        .from(schema.boards)
+        .where(eq(schema.boards.key, args.key));
+      if (!rows[0]) {
+        // 还没有缓存行时先建一行占位，下线状态才能落库。
+        const entry = PLAN_CATALOG.find((e) => e.key === args.key);
+        if (!entry || entry.externalUrl) {
+          return { ok: false, note: "这个入口没有可下线的源" };
+        }
+        await db.insert(schema.boards).values({
+          key: entry.key,
+          name: entry.name,
+          subtitle: entry.subtitle,
+          fetchedAt: 0,
+          disabled: args.disabled ? 1 : 0,
+        });
+      } else {
+        await db
+          .update(schema.boards)
+          .set({ disabled: args.disabled ? 1 : 0 })
+          .where(eq(schema.boards.key, args.key));
+      }
+      ctx.invalidateQueries();
+      return { ok: true, note: args.disabled ? "已下线该源" : "已恢复该源" };
+    },
+  }),
+
+  submitSummaryFeedback: defineAction({
+    description:
+      "给一条 AI 概述打反馈：rating=1 有用、-1 没用，同一条只留最新一次，汇总在源健康面板。仅站主可评。",
+    request: z.object({
+      boardKey: z.string().min(1).max(40),
+      title: z.string().trim().min(1).max(500),
+      url: z.string().max(2000).default(""),
+      rating: z.number().int().min(-1).max(1),
+    }),
+    response: z.object({ ok: z.boolean(), rating: z.number() }),
+    async handler(ctx, args) {
+      assertOwner(ctx, "评价 AI 概述");
+      const db = ctx.db<typeof schema>();
+      await db
+        .insert(schema.summaryFeedback)
+        .values({
+          boardKey: args.boardKey,
+          title: args.title,
+          url: args.url,
+          rating: args.rating,
+          createdAt: Date.now(),
+        })
+        .onConflictDoUpdate({
+          target: [
+            schema.summaryFeedback.boardKey,
+            schema.summaryFeedback.title,
+            schema.summaryFeedback.url,
+          ],
+          set: { rating: args.rating, createdAt: Date.now() },
+        });
+      ctx.invalidateQueries();
+      return { ok: true, rating: args.rating };
+    },
+  }),
+
+  getSummaryFeedback: defineAction({
+    description: "读取站主对某条 AI 概述的反馈（1 有用、-1 没用、0 未评）。",
+    request: z.object({
+      boardKey: z.string().min(1).max(40),
+      title: z.string().trim().min(1).max(500),
+      url: z.string().max(2000).default(""),
+    }),
+    response: z.object({ rating: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.summaryFeedback)
+        .where(
+          and(
+            eq(schema.summaryFeedback.boardKey, args.boardKey),
+            eq(schema.summaryFeedback.title, args.title),
+            eq(schema.summaryFeedback.url, args.url),
+          ),
+        )
+        .limit(1);
+      return { rating: rows[0]?.rating ?? 0 };
+    },
+  }),
+
+  updateAlertSettings: defineAction({
+    description:
+      "设置预警站外推送 webhook（Bark/Server酱/通用 JSON 接收地址，传空字符串清除）。预警命中且不在夜间静默期时 POST 推送。仅站主可改。",
+    request: z.object({ webhookUrl: z.string().trim().max(2000).default("") }),
+    response: z.object({ ok: z.boolean(), note: z.string() }),
+    async handler(ctx, args) {
+      assertOwner(ctx, "修改推送设置");
+      const url = args.webhookUrl.trim();
+      if (url) {
+        let parsed: URL;
+        try {
+          parsed = new URL(url);
+        } catch {
+          return { ok: false, note: "webhook 地址格式不对" };
+        }
+        const host = parsed.hostname.toLowerCase();
+        if (
+          !/^https?:$/.test(parsed.protocol) ||
+          host === "localhost" ||
+          host.endsWith(".local") ||
+          /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)
+        ) {
+          return { ok: false, note: "webhook 只接受公网 http(s) 地址" };
+        }
+      }
+      await setPref(ctx, "alertWebhookUrl", url);
+      ctx.invalidateQueries();
+      return { ok: true, note: url ? "webhook 已保存" : "webhook 已清除" };
+    },
+  }),
+
+  getPushConfig: defineAction({
+    description:
+      "取 PWA Web Push 的 VAPID 公钥（首次调用生成密钥对并存库），浏览器订阅推送时用。仅站主可取。",
+    request: z.object({}),
+    response: z.object({ publicKey: z.string() }),
+    async handler(ctx) {
+      assertOwner(ctx, "配置推送");
+      const keys = await ensureVapidKeys(ctx);
+      return { publicKey: keys.publicKey };
+    },
+  }),
+
+  registerPushSubscription: defineAction({
+    description:
+      "登记一台设备的 PWA Web Push 订阅（endpoint 与加密公钥），预警命中时服务端推送到该设备。仅站主可登记。",
+    request: z.object({
+      endpoint: z.string().min(1).max(2000),
+      p256dh: z.string().max(500).default(""),
+      auth: z.string().max(500).default(""),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      assertOwner(ctx, "登记推送设备");
+      const db = ctx.db<typeof schema>();
+      await db
+        .insert(schema.pushSubscriptions)
+        .values({
+          endpoint: args.endpoint,
+          p256dh: args.p256dh,
+          auth: args.auth,
+          createdAt: Date.now(),
+        })
+        .onConflictDoUpdate({
+          target: schema.pushSubscriptions.endpoint,
+          set: { p256dh: args.p256dh, auth: args.auth, createdAt: Date.now() },
+        });
       ctx.invalidateQueries();
       return { ok: true };
     },

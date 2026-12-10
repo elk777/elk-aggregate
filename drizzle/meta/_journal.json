@@ -29,6 +29,27 @@
       "when": 1796739556901,
       "tag": "0004_add_summaries_cache",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796811937547,
+      "tag": "0005_add_snapshots_subscriptions_alerts_prefs",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1796879582551,
+      "tag": "0006_add_digest_items",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796882126544,
+      "tag": "0007_share_alerts_history_health_feedback",
+      "breakpoints": true
     }
   ]
 }
