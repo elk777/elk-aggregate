@@ -9,8 +9,8 @@ import "../client/src/theme.css";
 export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
-  title: "可刷新热榜",
-  description: "聚合各平台热榜：全网事件、AI 大事、趋势与订阅预警",
+  title: "知热 ZhiRe",
+  description: "知热 ZhiRe · 聚合各平台热榜：全网事件、AI 大事、趋势与订阅预警",
   manifest: "/manifest.webmanifest",
   icons: {
     icon: "/icon-192.png",
@@ -18,7 +18,7 @@ export const metadata: Metadata = {
   },
   appleWebApp: {
     capable: true,
-    title: "热榜",
+    title: "知热 ZhiRe",
     statusBarStyle: "default",
   },
 };
