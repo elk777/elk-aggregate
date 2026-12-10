@@ -1,4 +1,4 @@
-// 可刷新热榜 Service Worker：缓存应用外壳，离线时能打开页面看缓存榜单。
+// 知热 ZhiRe Service Worker：缓存应用外壳，离线时能打开页面看缓存榜单。
 // 数据接口（POST actions）不缓存，始终走网络拿最新榜单。
 const CACHE = "hotlist-shell-v1";
 
