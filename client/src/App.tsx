@@ -1,9 +1,18 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
-import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+// 不带 macro 属性：Muse 构建会把普通 import 也替换成构建期算好的
+// 字段属性（SDK build 插件处理），Next.js 构建则走 lib/shims/fields.ts。
+import { actionFields } from "@hatch/space-sdk/fields";
 import type { Actions } from "../../server/src/actions";
-import { api, type ApiResponse } from "./api";
+import {
+  api,
+  API_BASE_URL,
+  getOwnerToken,
+  IS_STANDALONE,
+  setOwnerToken,
+  type ApiResponse,
+} from "./api";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -1790,7 +1799,7 @@ function MineSection({
       if (!("Notification" in window)) throw new Error("当前环境不支持通知");
       const permission = await Notification.requestPermission();
       if (permission !== "granted") throw new Error("通知权限未开启");
-      // 独立部署且已注册 Service Worker 时，登记 Web Push 订阅，关掉页面也能收到。
+      // Next.js 版且已注册 Service Worker 时，登记 Web Push 订阅，关掉页面也能收到。
       const registration = await navigator.serviceWorker?.getRegistration().catch(() => undefined);
       if (registration?.pushManager) {
         const { publicKey } = await api.getPushConfig({});
@@ -1809,7 +1818,7 @@ function MineSection({
         });
         return "PWA 推送已开启，预警会推送到这台设备";
       }
-      return "通知已开启：页面打开时新预警会弹通知；独立部署安装为 PWA 后可关掉页面推送";
+      return "通知已开启：页面打开时新预警会弹通知；安装为 PWA 后可关掉页面推送";
     },
     onSuccess: (msg) => {
       setNote(msg);
@@ -2211,7 +2220,49 @@ function MineSection({
       </div>
 
       <SourceHealthSection onRefreshBoard={onRefreshBoard} />
+
+      {IS_STANDALONE ? <ServerSettingsSection /> : null}
     </section>
+  );
+}
+
+// Next.js 独立部署形态才显示：后端域名来自环境变量 PUBLIC_API_BASE_URL，
+// 站主令牌填服务器 .env 里的 OWNER_TOKEN，
+// 填了才能改订阅、生成 AI 大事等站主操作；不填是访客只读。令牌只存本机。
+function ServerSettingsSection() {
+  const queryClient = useQueryClient();
+  const [token, setToken] = useState(() => getOwnerToken());
+  const [note, setNote] = useState("");
+  return (
+    <div className="rounded-[20px] bg-[var(--surface)] p-5 shadow-[0_2px_20px_rgba(17,17,17,0.04)]">
+      <h2 className="text-lg font-bold text-[var(--text)]">服务器设置</h2>
+      <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+        后端地址：{API_BASE_URL || "同源（当前域名）"}。站主令牌填服务器
+        .env 里的 OWNER_TOKEN，只保存在这台设备上；不填只能看榜单和已生成的概述。
+      </p>
+      <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+        <input
+          type="password"
+          aria-label="站主令牌"
+          placeholder="站主令牌（OWNER_TOKEN）"
+          value={token}
+          onChange={(e) => setToken(e.target.value)}
+          className="min-h-11 flex-1 rounded-full bg-black/[0.04] px-4 py-2.5 text-sm text-[var(--text)] outline-none dark:bg-white/[0.08]"
+        />
+        <button
+          type="button"
+          onClick={() => {
+            setOwnerToken(token);
+            setNote(token.trim() ? "令牌已保存到本机" : "令牌已清除，现在是访客身份");
+            void queryClient.invalidateQueries();
+          }}
+          className="min-h-11 shrink-0 rounded-full bg-[var(--text)] px-5 py-2.5 font-medium text-[var(--bg)] active:opacity-80"
+        >
+          保存令牌
+        </button>
+      </div>
+      {note ? <p className="mt-2 text-sm text-[var(--dim)]">{note}</p> : null}
+    </div>
   );
 }
 

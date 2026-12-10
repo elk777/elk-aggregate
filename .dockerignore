@@ -1,0 +1,17 @@
+node_modules
+.next
+.git
+.env
+server/.env
+app.db
+app.db-shm
+app.db-wal
+data
+audits
+.harness
+.space-build
+.space-build-cvm
+client/dist
+client/dist-cvm
+server/dist
+*.tsbuildinfo

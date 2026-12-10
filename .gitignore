@@ -2,9 +2,11 @@
 .env
 server/.env
 
-# 依赖与构建产物
+# 依赖与构建产物（Next.js + Muse 预览壳）
 node_modules/
 .bun-cache/
+.next/
+next-env.d.ts
 client/dist/
 client/dist-cvm/
 server/dist/
@@ -16,6 +18,7 @@ server/.tsbuildinfo.server
 app.db
 app.db-shm
 app.db-wal
+data/
 
 # Muse 运行时目录
 .harness/

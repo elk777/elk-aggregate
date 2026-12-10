@@ -1,0 +1,26 @@
+# 在仓库根目录运行（.env 也放根目录，模板见 .env.example）：
+#   cp .env.example .env   # 改域名、站主令牌、AI key
+#   docker compose up -d --build
+services:
+  hotlist:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: elk-aggregate-nextjs:latest
+    container_name: elk-aggregate
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PORT: "8787"
+      DATABASE_PATH: /app/data/app.db
+    ports:
+      # 只绑本机，由 Caddy/Nginx 反代到你的域名并上 HTTPS（见 README）。
+      # 没有反代、想直接用 IP:8787 访问时改成 "8787:8787"。
+      - "127.0.0.1:8787:8787"
+    volumes:
+      # 数据库持久化：榜单缓存、AI 概述、订阅预警都在这个 app.db 里。
+      - hotlist-data:/app/data
+
+volumes:
+  hotlist-data:

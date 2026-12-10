@@ -2,100 +2,195 @@
 
 聚合各平台热榜（标题、排名、热度），点条目先进自有详情页看 AI 概述
 （概述 / 发生了什么 / 为什么火 / 各方说法 / 要点），再决定是否跳原站。
+Web + H5 同一页面，桌面与手机自适应，不打包原生 App。
+
+## 技术架构（Next.js + React 全栈）
+
+一个 Next.js 工程同时跑前端页面与后端接口，部署到自有云服务器：
+
+```
+浏览器 / 手机 H5 / PWA
+        │  HTTPS
+        ▼
+Caddy 或 Nginx（反代 + HTTPS 证书）
+        ▼
+Next.js 15（Node 22，单进程，端口 8787）
+  ├─ app/            App Router 页面（SSR 外壳 + 骨架屏）
+  ├─ app/actions/    Route Handler：POST {action, args} 数据接口
+  ├─ instrumentation.ts  进程内定时任务（分级刷新/预热/AI 大事）
+  ├─ lib/            服务端运行时（SQLite/迁移/站主校验/限流）与垫片
+  ├─ client/src/     React 界面（榜单/AI 大事/事件/我的，桌面+H5）
+  ├─ server/src/     榜单动作逻辑（59 入口采集、AI 概述、事件聚合…）
+  └─ SQLite app.db   Drizzle ORM，榜单缓存/概述/快照/订阅都在一个文件
+```
+
+- 前端 React 19 + TanStack Query + Tailwind CSS v4 + Recharts；
+  后端 Next.js Route Handlers + Drizzle + better-sqlite3。
+- 域名是环境变量：`.env` 的 `PUBLIC_API_BASE_URL` 运行时注入页面，
+  改域名重启即可，不用重新构建；页面与接口同域名时可不填（同源）。
+- Muse 里的预览版与 Next.js 版共用同一份 `client/` + `server/`
+  源码（SDK 导入经 `lib/shims/` 垫片重定向），业务逻辑只有一份。
+  `@hatch/space-sdk` 在 `package.json` 里是可选依赖，服务器/本地
+  安装时不存在会自动跳过，出现相关警告是正常的。
+
+## 本地运行
+
+需要 Node 22 以上（服务器上还要有 `curl` 命令，36氪/快手/魔搭
+直连要用；Docker 镜像已内置）。
+
+```bash
+git clone https://github.com/elk777/elk-aggregate.git
+cd elk-aggregate
+cp .env.example .env   # 填 OWNER_TOKEN、AI_API_KEY，域名按需填
+npm install            # 或 bun install
+npm run dev            # 开发模式，http://localhost:8787
+# 生产模式：
+npm run build && npm run start
+```
+
+首次打开榜单为空时会自动全量刷新（约 1 分钟），之后定时任务
+每 5 分钟只刷到期的榜。本地已有 `app.db` 会直接复用（概述缓存、
+历史快照都在里面），没有则新建 `data/app.db`。
+
+## 部署到云服务器（Docker，推荐）
+
+前提：云服务器装好 Docker（含 compose 插件），域名已备案并解析
+到服务器公网 IP，安全组/防火墙放行 80、443。
+
+```bash
+git clone https://github.com/elk777/elk-aggregate.git
+cd elk-aggregate
+cp .env.example .env   # 改域名、站主令牌、AI key
+docker compose up -d --build
+curl http://127.0.0.1:8787/healthz
+# 返回 {"ok":true,"framework":"Next.js",...} 即正常
+```
+
+`.env` 里必填两项（模板 `.env.example` 有逐项说明）：
+
+- `OWNER_TOKEN=<自己设的长随机串>`；
+- `AI_API_KEY=<中转站 key>`（Next 版没有 Muse 连接器，必须填
+  自己的；`AI_BASE_URL`/`AI_MODEL` 已有默认值，可换站换模型）。
+
+`PUBLIC_API_BASE_URL=https://你的域名` 按需填，换域名改这一行
+重启容器即可。
+
+### 配 HTTPS 反代（二选一）
+
+容器只监听本机 8787，由反代对域名提供 HTTPS：
+
+Caddy（自动签证书，省事）——`/etc/caddy/Caddyfile`：
+
+```
+hot.example.com {
+    reverse_proxy 127.0.0.1:8787
+}
+```
+
+Nginx——站点配置里加（再用 `certbot --nginx -d 你的域名` 签证书）：
+
+```nginx
+server {
+    listen 80;
+    server_name hot.example.com;
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # 全量刷新/AI 概述可能跑几十秒，放宽超时
+        proxy_read_timeout 300s;
+    }
+}
+```
+
+然后浏览器打开 `https://你的域名` 就能用；手机浏览器可
+「添加到主屏幕」装成 PWA（`public/manifest.webmanifest` +
+`public/sw.js`，离线可打开外壳，数据接口不缓存）。
+
+### 站主令牌
+
+访客只能看榜单和已生成的 AI 概述；改订阅、关注频道、生成
+AI 大事、下线源等站主操作需要令牌。打开网页「我的 → 服务器
+设置」，填 `.env` 里的 `OWNER_TOKEN` 保存即可，令牌只存在
+这台设备上。不配 `OWNER_TOKEN` 时所有访客都是站主——只适合
+本机/内网，公网别这么干。
+
+### 日常运维
+
+```bash
+docker compose logs -f                       # 看日志
+git pull && docker compose up -d --build     # 更新到最新代码
+# 备份数据库（榜单缓存、概述、订阅全在这一个文件）
+docker run --rm -v elk-aggregate_hotlist-data:/data -v "$PWD":/backup \
+  alpine cp /data/app.db /backup/app.db.bak
+```
+
+想把 Muse 里现有的数据搬过来：把现有的 `app.db` 拷进数据卷
+覆盖即可，服务启动时会自动识别已有数据库、不重复跑迁移。
 
 ## 源码同步
 
 源码仓库：https://github.com/elk777/elk-aggregate.git
 
-- 仓库里是完整源码：前端 `client/`、后端 `server/`、数据库迁移
-  `drizzle/`、配置模板 `.env.example` 和本说明。后续改动基于这份
-  源码修改，改完同步回仓库，本地 `git pull` 即为最新。
-- 不进仓库的：`.env`（含中转站 key）、`app.db`（榜单与概述缓存）、
-  `node_modules/` 和构建产物，见 `.gitignore`。
-- 这是 Muse 的 TypeScript web artifact 源码，依赖
-  `@hatch/space-sdk`（`package.json` 里指向 Muse 本地路径），
-  在 Muse 里构建运行；克隆到本地主要用于查看和同步源码，
-  脱离 Muse 独立部署需要替换该 SDK 依赖。
+- 仓库里是完整源码：Next.js 全栈工程（`app/`、`lib/`、
+  `client/`、`server/`、`drizzle/` 迁移、Docker 文件与本说明）。
+  后续改动基于这份源码修改，改完同步回仓库，本地 `git pull`
+  即为最新。
+- 不进仓库的：`.env`（含中转站 key）、`app.db`（榜单与概述
+  缓存）、`node_modules/`、`.next/` 构建产物，见 `.gitignore`。
 
 ## AI 概述配置（环境变量）
 
-概述走 OpenAI 兼容中转站，配置全部在环境变量里，不写死在代码中。
-把根目录的 `.env.example` 复制为 `.env` 后填写即可（`.env` 不要提交
-到代码仓库）：
+概述走 OpenAI 兼容中转站，配置全部在 `.env` 里，不写死在代码中
+（见 `.env.example`）：`AI_BASE_URL`（默认
+`https://codegoai.com/v1`）、`AI_API_KEY`、`AI_MODEL`（多个模型
+逗号分隔、并行竞速最多前 3 个，谁先成功返回用谁）、可选
+`AI_TIMEOUT_MS`。在 Muse 预览版里可以不填 `AI_API_KEY`，
+后端走已通过安全卡片连接的 Codegoai 连接器，key 不进入项目代码；
+Next.js 独立部署必须填自己的 key。
 
-```ini
-# 中转站地址，可带或不带 /v1
-AI_BASE_URL=https://codegoai.com/v1
-
-# 中转站 key
-AI_API_KEY=
-
-# 模型名，多个用英文逗号分隔，并行调用竞速（最多前 3 个），谁先成功返回用谁
-AI_MODEL=deepseek-v4.1-flash-1017,deepseek-v4.1-flash,glm-5.3-flash
-
-# 可选：单个模型调用超时上限（毫秒），默认 120000
-# AI_TIMEOUT_MS=120000
-```
-
-说明：
-
-- 在 Muse 里可以不填 `AI_API_KEY`：`AI_BASE_URL` 是
-  `codegoai.com` 时，后端走已通过安全卡片连接的 Codegoai
-  连接器，key 不进入项目代码。导出到实际项目后，在 `.env` 里填
-  自己的 key 即可直连，换中转站、换模型只改这个文件。
-- 后端实际读取位置：进程环境变量优先，其次项目根目录 `.env`，
-  再其次 `server/.env`（见 `server/src/privileged.ts`）。
-- 同一条概述缓存 24 小时，详情页点「重新生成概述」才会重新整理。
+- 概述缓存按榜单节奏分级（实时榜 6 小时、日更 24 小时、慢变
+  72 小时），同事件跨榜复用；详情页点「重新生成概述」才重整理。
   整理中页面只显示「正在整理描述…」，不展示模型信息。
-- 生成前会先搜参考材料打底，提示词要求只依据标题和材料写、
-  材料不足就明说，不编造，全部用简体中文解释（国外信息也翻译成
-  中文说明）；整理失败时只提示可重试并保留原站链接，不编内容。
+- 生成前先搜参考材料打底（`SEARCH_PROVIDER` 默认 DuckDuckGo
+  免费通道，可换 brave/tavily），材料不足明说不编造，全部用
+  简体中文解释（国外信息也翻译成中文说明）；整理失败只提示
+  可重试并保留原站链接。
 
-## 定时推送与概述预热
+## 定时任务与概述预热
 
-- AI 大事是顶部页签里的独立板块（不再放在页面底部）：每日大事
-  每天早上、每周大事和源巡检每周一由定时任务调用 `generateDigest`
-  生成；板块内也可点「生成今日 / 本周 AI 大事 / 立即源巡检」立即
-  生成，同日同类不重复。每日/每周大事只依据当前 AI 相关榜单标题
-  整理，不编造标题外细节，全部用简体中文解释，国外信息也翻译成
-  中文说明。首页 AI 大事卡和 AI 大事板块都同时展示最新一条每日
-  大事与最新一条每周大事（`listDigests` 保证最新每周不被每日挤出
-  列表），其余历史按时间倒序跟在后面。
-- 精选 9 源前 10 名的 AI 概述会提前预热（页面打开、全部刷新后和
-  定时任务各补一轮，单模型生成省额度），点开详情直接
-  有得看；没预热到的条目点开时仍会三模型竞速现生成。
-- 写入/删除推送、生成推送都只有站主能操作；非站主只能看已缓存
-  的概述和已有推送。
+进程内定时任务（`instrumentation.ts`，`ENABLE_SCHEDULER=false`
+可关闭）：每 5 分钟分级到期刷新、每 15 分钟概述预热、AI 每日
+大事每天 08:00、每周大事每周一 08:30、源巡检每周一 09:00
+（上海时间）。
+
+- AI 大事是顶部页签里的独立板块，首页卡与板块内都同时展示
+  最新每日大事与最新每周大事；板块内也可手动重新生成。
+  大事只依据当前 AI 相关榜单标题整理，不编造标题外细节，
+  提到的榜单条目可点开跳详情页。
+- 精选源与各榜前排条目的 AI 概述会提前预热，点开详情直接
+  有得看；没预热到的条目点开时现生成（三模型并行竞速）。
 
 ## 全网事件、趋势、个人频道与订阅预警
 
-- 「全网事件」页签把同一件事在多个榜单上的条目按 TF-IDF
-  向量相似度聚合成一张事件卡（覆盖榜单数、最高名次、
-  归一化综合热度），聚错可人工修正（移出条目/改标题）；
-  事件卡与 AI 大事卡可生成分享卡片图片（PNG 下载，全部条目
-  都上卡、高度随内容自适应成长图，不截断）。各列表加载中
-  显示骨架屏占位。
-- 条目旁 ↑↓ 是与上一轮刷新对比的排名变化；点开详情有近
-  30 天排名与热度曲线。每次刷新存一份每榜前 50 名快照
-  （保留 30 天，7 天前降采样为每天一份），并建历史索引：
+- 「全网事件」把同一件事在多个榜单上的条目按 TF-IDF 向量
+  相似度聚合成事件卡（覆盖榜单数、最高名次、归一化综合
+  热度），聚错可人工修正；事件卡与 AI 大事卡可生成分享
+  长图 PNG 下载（全部条目上卡，不截断）。各列表加载中
+  显示骨架屏。
+- 条目旁 ↑↓ 是与上一轮刷新对比的排名变化；详情页有近
+  30 天排名与热度曲线。快照保留 30 天，历史索引长期保留：
   搜索可查关键词首次上榜、出现次数与最佳名次。
-- 「我的」页签：关注榜单组个人频道；按关键词/行业/公司/
-  人物订阅预警，可按名次、排名跃升、多平台共振触发，带
-  夜间静默与站外推送（webhook：Bark/Server酱/通用 JSON；
-  PWA Web Push 设备订阅）；源健康面板看每个源状态、失败
-  次数与下次到期，可单源下线/恢复。AI 概述详情页可点
-  「有用/没用」反馈，汇总在源健康面板。
+- 「我的」：关注榜单组个人频道；按关键词/行业/公司/人物
+  订阅预警，可按名次、排名跃升、多平台共振触发，带夜间
+  静默与站外推送（webhook：Bark/Server酱/通用 JSON；PWA
+  Web Push 设备订阅）；源健康面板看每个源状态、失败次数
+  与下次到期，可单源下线/恢复。AI 概述详情可点「有用/没用」
+  反馈，汇总在源健康面板。
 - 分级刷新：综合社交 10 分钟、科技/财经 30 分钟、AI 资讯
-  60 分钟、天榜/周榜按日/周；定时任务每 5 分钟只刷新
-  到期的榜，刷新进进程内队列串行执行。
-- 刷新稳定性：快手/魔搭走 curl 直连（服务端 fetch 被上游
-  拖住），虎嗅走官方 RSS 截断读取，全量刷新慢源先跑、
-  失败自动重试一轮。
-
-## PWA
-
-独立部署时可安装到主屏幕、离线打开看缓存外壳：
-`client/manifest.webmanifest` 与图标已随构建进 `client/dist/`，
-把 `client/sw.js` 手动放到 dist 同目录一起发布即可
-（托管构建只允许一个 JS bundle，sw.js 不能自动进 dist）。
-在 Muse 的 iframe 里不注册 Service Worker。
+  60 分钟、天榜/周榜按日/周；刷新进进程内队列串行执行，
+  失败保留旧缓存并在卡片页脚标注原因。
+- 覆盖 53/59 个榜单入口；小红书、微信搜一搜、淘宝、京东、
+  Reddit、YouTube 6 个无可靠免费源，继续外链占位并在
+  「未接通」页逐个写明原因。
