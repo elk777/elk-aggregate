@@ -199,3 +199,29 @@ Imagery not needed: a text hot-list aggregator; board identity is typographic (n
 - Change: the self-hosted deployment is now a Next.js 15.5 + React 19 fullstack project at repo root — App Router page (`app/page.tsx`, dynamic SSR shell + skeletons, desktop/H5 same page), Route Handler `app/actions/route.ts` (POST {action,args}, rate limit + owner-token check), `app/healthz/route.ts`, `instrumentation.ts` in-process scheduler (5min due refresh / 15min prewarm / daily 08:00 / weekly Mon 08:30 / health Mon 09:00 Asia/Shanghai), `lib/hotlist-runtime.ts` (better-sqlite3 + Drizzle, drizzle/ migrations, privileged AI/curl channels, DuckDuckGo/brave/tavily search), `lib/shims/` replacing @hatch/space-sdk imports so the same `client/` UI + `server/` actions run unchanged. Domain stays an env var: `PUBLIC_API_BASE_URL` injected at request time in `app/layout.tsx` (change domain = edit .env + restart); empty = same-origin. Root `Dockerfile` (Next standalone, node:22, curl for 36kr/kuaishou/modelscope) + `docker-compose.yml` + `.env.example` replace the previous Bun standalone server; Capacitor config, Android/iOS GitHub workflows and `deploy/` were removed per the no-App decision. `@hatch/space-sdk` moved to optionalDependencies so clone-and-install outside Muse skips it (verified: npm/bun tolerate the missing optional file tarball; `npm ci` does not, so docs use `npm install` and direct deps are pinned exact).
 - Muse preview shell unchanged in behavior: Muse's runtime cannot run a Next.js server, so inside Muse the same UI/actions still run on the artifact runtime; the Next.js build is the deployable Web+H5 version for the user's cloud server + filed domain. Disclosed to user, not presented as Muse itself running Next.
 - Verified in sandbox: `tsc -p tsconfig.json` clean; `next build` succeeds (routes /, /actions, /healthz dynamic); `next start` on a fresh temp DB applied migrations 0001-0007, /healthz returned framework Next.js + injected domain, SSR homepage contained search box/精选榜单/AI大事 and runtime config, listDigests empty-ok, guest deleteDigest rejected （只有站主）, owner token accepted, unknown action 404, refreshBoard wbHot fetched 50 real items in ~2s. Docker image itself not built here (no Docker in sandbox); Dockerfile follows Next standalone layout and copies drizzle/public explicitly.
+
+## Amendment 2026-12-10: 顶部 Logo 换用户选定的白底火焰柱状图
+- User request: `用这个吧 换成白色背景图呢`，原图为用户上传的 `workspace/user/media_library/image/image-0fc258f5.png`（深底红橙火焰 + 白色柱状图）。
+- 白色背景版文件：`workspace/imagine_media/media-generation-zhire-logo-white-bg-0-30d739a3-6ff9-4304-b5dc-b4a59bdda3f3.webp`（1600×1600，白底）。
+- 已裁去大面积白边（以火焰主体为中心裁方图、缩至 512×512）存入 `client/src/assets/zhire-logo.webp`，替换顶部搜索框左侧 Logo，位置与尺寸不变。
+
+## Amendment 2026-12-10: 顶部 Logo 换柱形图更明显的版本
+- User feedback: `中间那三个柱形图不太明显`（上一版白色柱形图在白底上对比弱）。
+- 新版文件：`workspace/imagine_media/media-generation-zhire-logo-white-bg-bars-clear-0-1c3a4cb0-0f62-43f0-af13-aaa335a70994.webp`（1600×1600，白底，三根柱形图加粗加高、深色高对比）。
+- 已裁去外围浅灰边与大面积白边（以火焰主体为中心裁 1020×1020 方图、缩至 512×512）存入 `client/src/assets/zhire-logo.webp`，替换顶部搜索框左侧 Logo，位置与尺寸（44×44）不变，小尺寸下三根柱形图清晰可辨。
+- 纠正（同日）：三根柱子不要黑色，改用与火焰一致的橙红色渐变版本 `workspace/imagine_media/media-generation-zhire-logo-white-bg-bars-orang-0-fee94104-6786-4e5a-a452-3dda8215609d.webp`（1600×1600，白底，柱子加粗加高），以火焰主体为中心裁 1040×1040 方图、缩至 512×512 存入 `client/src/assets/zhire-logo.webp`；黑色柱子版本不再使用。
+
+## Amendment 2026-12-10: 顶部 Logo 换无白色背景版
+
+- 无白底版文件：`workspace/imagine_media/media-generation-zhire-logo-no-bg-0-ed953a5f-659a-4670-a4a2-f0adb2778c8e.webp`（1600×1600，只有橙红火焰和三根橙红渐变柱子）。
+- 原图底色为浅灰（非透明通道），已把中性浅灰底抠为透明、裁去四周留白并缩至 512×512 存入 `client/src/assets/zhire-logo.webp`；顶部 Logo 去掉原来的白色圆底与描边，位置与尺寸（44×44）不变，直接融进顶部浅灰底，深色模式下同样无白块。
+
+## Amendment 2026-12-10: 顶部 ZhiRe 改艺术写法（轻体斜体衬线）
+- User feedback: `艺术一点的写法呢 现在太规整了`（此前 ZhiRe 为标准无衬线轻体、粗细均匀）。
+- 顶部 Logo 右侧 ZhiRe 改为轻体斜体衬线：Noto Serif Display Light Italic（OFL 授权的开源字体），带笔触粗细对比与弧度；位置与字号（20px）不变，只换字体。
+- 只把 Z/h/i/R/e 五个字母子集为约 3KB woff2 以 data URI 嵌入 `client/src/theme.css` 的 `@font-face`（`.zhire-wordmark`），不依赖 Google Fonts 等外网字体，Muse 内与独立部署（Next.js）显示一致；回退为 Georgia/Times New Roman/宋体斜体衬线。
+
+## Amendment 2026-12-10: 顶部 ZhiRe 换第 2 种斜体衬线（撤下毛笔字）
+- User feedback: `换错了 换 2 斜体衬线`（此前误换第 3 种毛笔字）。
+- 第 2 种文件：`workspace/imagine_media/media-generation-zhire-artistic-2-serif-0-fe908a0d-886f-4196-a0b1-7d4b88ae8d65.webp`（2736×912，白底，轻体斜体衬线、字距宽）。
+- 已裁去大面积白边、白底抠为透明、缩至 880×256 存入 `client/src/assets/zhire-serif.webp`，替换顶部搜索框左侧 Logo 右边的 ZhiRe（高 32px、桌面 36px，深色模式反白）；毛笔字版 `zhire-brush.webp` 已删除不再使用。
