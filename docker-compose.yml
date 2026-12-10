@@ -1,3 +1,4 @@
+# 知热 ZhiRe 部署（docker compose）。
 # 在仓库根目录运行（.env 也放根目录，模板见 .env.example）：
 #   cp .env.example .env   # 改域名、站主令牌、AI key
 #   docker compose up -d --build
