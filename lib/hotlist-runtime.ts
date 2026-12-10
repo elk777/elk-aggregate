@@ -360,6 +360,8 @@ export function rateLimited(ip: string): boolean {
 export function healthInfo() {
   return {
     ok: true,
+    name: "知热",
+    englishName: "ZhiRe",
     framework: "Next.js",
     time: new Date().toISOString(),
     apiBaseUrl: publicApiBaseUrl() || "(同源)",
