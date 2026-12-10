@@ -5,6 +5,14 @@ import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 // 字段属性（SDK build 插件处理），Next.js 构建则走 lib/shims/fields.ts。
 import { actionFields } from "@hatch/space-sdk/fields";
 import type { Actions } from "../../server/src/actions";
+import zhiReLogo from "./assets/zhire-logo.webp";
+import zhiReSerif from "./assets/zhire-serif.webp";
+
+// Muse 构建导入图片得到路径字符串，Next.js 得到 { src } 对象，统一取 src。
+const ZHI_RE_LOGO_SRC =
+  typeof zhiReLogo === "string" ? zhiReLogo : zhiReLogo.src;
+const ZHI_RE_SERIF_SRC =
+  typeof zhiReSerif === "string" ? zhiReSerif : zhiReSerif.src;
 import {
   api,
   API_BASE_URL,
@@ -392,7 +400,7 @@ function ShareCardButton({
       const dateText = new Date().toLocaleDateString("zh-CN", {
         year: "numeric", month: "long", day: "numeric",
       });
-      ctx.fillText(`可刷新热榜 · ${dateText}`, X, height - 104);
+      ctx.fillText(`知热 ZhiRe · ${dateText}`, X, height - 104);
       canvas.toBlob((blob) => {
         setBusy(false);
         if (!blob) return;
@@ -2971,11 +2979,32 @@ export function App() {
     <div className="min-h-screen bg-[var(--bg)]">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
       <main className="mx-auto max-w-6xl px-4 pb-32 sm:px-5">
-        {/* 顶部只有搜索框（不要大标题）：浅灰圆角条 + 右侧刷新图标，
-            下方单行横滑文字分类，选中黑字加粗 + 红下划线。 */}
+        {/* 顶部：ZhiRe logo（橙红火焰 + 三根橙红柱子，透明无底版）在
+            搜索框左侧、右边紧贴英文品牌名 ZhiRe（不要中文），Logo 加名字
+            组成完整品牌，直接融进顶部底色。浅灰圆角搜索条 + 右侧刷新
+            图标，下方单行横滑文字分类。 */}
         <div className="sticky top-0 z-40 -mx-4 bg-[var(--bg)]/95 px-4 pt-3 backdrop-blur sm:-mx-5 sm:px-5">
           <div className="flex items-center gap-2">
-            <label className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-full bg-black/[0.045] px-4 dark:bg-white/[0.08] sm:max-w-md">
+            <div className="flex shrink-0 items-center gap-1.5">
+              <img
+                src={ZHI_RE_LOGO_SRC}
+                alt=""
+                width={44}
+                height={44}
+                className="h-11 w-11 shrink-0 object-contain p-1"
+              />
+              {/* 斜体衬线写法（第 2 种）：轻体斜体衬线、字距宽，透明底
+                  墨迹图紧贴 Logo 右边；字高约 Logo 的四成、不抢搜索框，
+                  深色模式反白。 */}
+              <img
+                src={ZHI_RE_SERIF_SRC}
+                alt="ZhiRe"
+                width={880}
+                height={256}
+                className="h-[18px] w-auto shrink-0 object-contain dark:invert sm:h-5"
+              />
+            </div>
+            <label className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-full bg-black/[0.045] px-3.5 dark:bg-white/[0.08] sm:max-w-md">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="shrink-0 text-[var(--dim)]" aria-hidden="true">
                 <circle cx="11" cy="11" r="7" />
                 <path d="m20 20-3.8-3.8" />
@@ -2986,7 +3015,7 @@ export function App() {
                 enterKeyHint="search"
                 autoComplete="off"
                 aria-label="搜索热榜、事件、关键词"
-                placeholder="搜索热榜、事件、关键词"
+                placeholder="搜索热榜、事件"
                 value={keyword}
                 onChange={(e) => setKeyword(e.target.value.trim())}
                 className="min-h-11 min-w-0 flex-1 bg-transparent py-2.5 text-base text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
