@@ -423,7 +423,12 @@ export function startScheduler(): void {
     () => run("到期刷新", "refreshBoards", { force: true, mode: "due" }),
     5 * 60 * 1000,
   ).unref();
-  // AI 概述预热：每 15 分钟一轮。
+  // AI 概述预热：每 15 分钟一轮。启动后 60 秒先跑一轮（等 15 秒那次到期刷新先把榜单拉回来），
+  // 否则重建后缓存是空的，访客在第一轮预热前点开详情页都看不到概述。
+  setTimeout(
+    () => run("概述预热", "prewarmSummaries", { maxItems: 12 }),
+    60_000,
+  ).unref();
   setInterval(
     () => run("概述预热", "prewarmSummaries", { maxItems: 12 }),
     15 * 60 * 1000,
