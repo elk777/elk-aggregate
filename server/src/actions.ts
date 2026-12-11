@@ -4314,11 +4314,12 @@ export const Actions = {
 
   receiveDigest: defineAction({
     description:
-      "定时任务接收接口：把 AI 每日/每周大事解读、源健康巡检等推送写入热榜页展示，kind 取 daily/weekly/health/custom，body 为纯文本（换行分段）。",
+      "定时任务接收接口：把 AI 每日/每周大事解读、源健康巡检等推送写入热榜页展示，kind 取 daily/weekly/health/custom，body 为纯文本（换行分段）。可选传入 items（大事提到的榜单条目数组，与站内生成的大事同格式，存入后点开跳对应条目详情页）；不传则为空。",
     request: z.object({
       kind: z.enum(["daily", "weekly", "health", "custom"]).default("custom"),
       title: z.string().trim().min(1).max(200),
       body: z.string().trim().min(1).max(20000),
+      items: z.array(digestItemSchema).default([]),
     }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
@@ -4330,6 +4331,7 @@ export const Actions = {
           kind: args.kind,
           title: args.title,
           body: args.body,
+          itemsJson: JSON.stringify(args.items ?? []),
           createdAt: Date.now(),
         })
         .returning({ id: schema.digests.id });
