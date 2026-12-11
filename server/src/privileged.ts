@@ -159,8 +159,8 @@ async function callDirect(
       body: JSON.stringify({
         model,
         messages: [{ role: "user", content: prompt }],
-        // glm-5.3-flash 会先花 token 思考，额度太小正文会是空的。
-        max_tokens: 2000,
+        // 中转站现在强制推理，推理 token 也占 max_tokens：2000 会被推理占光、正文为空（finish_reason: length），实测 1017 版推理占 3237 token，所以提到 8000。
+        max_tokens: 8000,
         temperature: 0.2,
       }),
     });
